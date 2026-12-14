@@ -39,6 +39,7 @@ from megatron.core.utils import get_model_config
 from megatron.bridge.diffusion.common.dllm import forward_process_simple_masking
 from megatron.bridge.diffusion.models.common.dgpt_step import get_batch
 from megatron.bridge.training.state import GlobalState
+from megatron.bridge.utils.common_utils import print_rank_0
 
 
 logger = logging.getLogger(__name__)
@@ -115,7 +116,7 @@ class MDLMStep:
         la = model(input_ids=a, position_ids=pos, attention_mask=None)
         lb = model(input_ids=b, position_ids=pos, attention_mask=None)
         diff = (la[:, 0].float() - lb[:, 0].float()).abs().max().item()
-        logger.warning(f"[MDLMStep] bidirectional check: max |dlogit(pos 0)| after editing last token = {diff:.3e}")
+        print_rank_0(f"[MDLMStep] bidirectional check: max |dlogit(pos 0)| after editing last token = {diff:.3e}")
         assert diff > 0, "Attention is NOT bidirectional: position 0 ignores the last token"
 
 
