@@ -1,0 +1,143 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""MDLMStep: forward step for pure masked-diffusion LM pretraining (LLaDA).
+
+Implements the LLaDA pretraining objective (ML-GSAI/LLaDA GUIDELINES.md):
+
+    t ~ U(0, 1);  p_mask = (1 - eps) * t + eps            (one t per sequence)
+    each token is independently replaced by [MASK] with probability p_mask
+    loss = sum_{masked i} CE(logits_i, x_i) / p_mask  /  (batch * seq_len)
+
+The model is run ONCE on the noised sequence with fully bidirectional attention (no causal mask,
+no clean copy, no autoregressive term). Labels are the original tokens at the SAME position
+(no next-token shift). LLaDA's 1%-random-length sampling is a data-pipeline detail and is not
+applied here.
+"""
+
+import logging
+from functools import partial
+from typing import Iterable
+
+import torch
+from megatron.core import parallel_state
+from megatron.core.models.gpt import GPTModel
+from megatron.core.rerun_state_machine import get_rerun_state_machine
+from megatron.core.utils import get_model_config
+
+from megatron.bridge.diffusion.common.dllm import forward_process_simple_masking
+from megatron.bridge.diffusion.models.common.dgpt_step import get_batch
+from megatron.bridge.training.state import GlobalState
+
+
+logger = logging.getLogger(__name__)
+
+
+class MDLMStep:
+    """Forward step for masked-diffusion (MDLM / LLaDA) training."""
+
+    def __init__(self, mask_token_id: int = 126336, eps: float = 1e-3, seed: int = 1234,
+                 check_bidirectional: bool = True):
+        self.mask_token_id = mask_token_id
+        self.eps = eps
+        self.seed = seed
+        self.check_bidirectional = check_bidirectional
+        self._noise_generator = None
+
+    def __call__(
+        self,
+        state: GlobalState,
+        data_iterator: Iterable,
+        model: GPTModel,
+        return_schedule_plan: bool = False,
+    ) -> tuple[torch.Tensor, partial]:
+        assert not return_schedule_plan, "MDLMStep does not support schedule plans"
+        timers = state.timers
+        config = get_model_config(model)
+
+        if self._noise_generator is None:
+            # Independent masking noise per data-parallel rank, identical across TP/PP/CP ranks.
+            dp_rank = parallel_state.get_data_parallel_rank(with_context_parallel=True)
+            self._noise_generator = torch.Generator(device="cuda")
+            self._noise_generator.manual_seed(self.seed + 100 * dp_rank)
+
+        timers("batch-generator", log_level=2).start()
+        tokens, _labels, _loss_mask, _attention_mask, position_ids, cu_seqlens, _, _ = get_batch(
+            data_iterator, state.cfg
+        )
+        timers("batch-generator").stop()
+        if cu_seqlens is not None:
+            raise ValueError("Packed sequences are not supported by MDLMStep")
+
+        noisy_tokens, masked_indices, p_mask = forward_process_simple_masking(
+            tokens, mask_token_id=self.mask_token_id, eps=self.eps, generator=self._noise_generator
+        )
+
+        if self.check_bidirectional:
+            self._assert_bidirectional(model, noisy_tokens, position_ids)
+            self.check_bidirectional = False
+
+        # attention_mask=None: LLaDA15TEDotProductAttention then runs TE attention with no_mask
+        # (fully bidirectional). labels=tokens: predict the original token at each position.
+        per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None, labels=tokens)
+
+        weights = masked_indices.float() / p_mask
+        loss_function = partial(
+            _mdlm_loss,
+            weights,
+            tokens.numel(),
+            masked_indices,
+            check_for_nan_in_loss=state.cfg.rerun_state_machine.check_for_nan_in_loss,
+        )
+        return per_token_ce, loss_function
+
+    @torch.no_grad()
+    def _assert_bidirectional(self, model, noisy_tokens, position_ids):
+        """One-time proof that attention is bidirectional: changing the LAST token must change the
+        logits at position 0 (impossible under a causal mask)."""
+        if parallel_state.get_pipeline_model_parallel_world_size() != 1:
+            return
+        a = noisy_tokens[:1].clone()
+        b = a.clone()
+        b[0, -1] = (a[0, -1] + 1) % self.mask_token_id
+        pos = position_ids[:1] if position_ids is not None else None
+        la = model(input_ids=a, position_ids=pos, attention_mask=None)
+        lb = model(input_ids=b, position_ids=pos, attention_mask=None)
+        diff = (la[:, 0].float() - lb[:, 0].float()).abs().max().item()
+        logger.warning(f"[MDLMStep] bidirectional check: max |dlogit(pos 0)| after editing last token = {diff:.3e}")
+        assert diff > 0, "Attention is NOT bidirectional: position 0 ignores the last token"
+
+
+def _mdlm_loss(
+    weights: torch.Tensor,
+    num_tokens: int,
+    masked_indices: torch.Tensor,
+    output_tensor: torch.Tensor,
+    check_for_nan_in_loss: bool = True,
+):
+    """LLaDA loss: sum(CE/p_mask over masked) normalised by batch*seq_len (all tokens)."""
+    loss = torch.sum(output_tensor.view(-1).float() * weights.view(-1))
+    if check_for_nan_in_loss:
+        rsm = get_rerun_state_machine()
+        rsm.validate_result(result=loss, rejection_func=torch.isnan, message="found NaN in MDLM loss",
+                            tolerance=0.0, fatal=True)
+        rsm.validate_result(result=loss, rejection_func=torch.isinf, message="found Inf in MDLM loss",
+                            tolerance=0.0, fatal=True)
+    n = torch.tensor(num_tokens, device=loss.device, dtype=torch.int)
+    n_masked = masked_indices.sum().to(torch.float)
+    report = {
+        "lm loss": torch.cat([loss.clone().detach().view(1), n.view(1)]),
+        "masked frac": torch.cat([n_masked.view(1), n.float().view(1)]),
+    }
+    return loss, n, report
