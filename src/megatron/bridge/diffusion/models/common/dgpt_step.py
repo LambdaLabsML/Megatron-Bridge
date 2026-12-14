@@ -202,7 +202,10 @@ class DGPTStep:
             core_model = core_model.language_model
 
         # DLM cross-entropy on masked tokens, scaled by 1/p_mask
-        output_tensor = core_model.compute_language_model_loss(labels, logits.transpose(0, 1).contiguous())
+        # Both loss calls slice the same logits; fused CE (TE and native) writes into its input in place.
+        # With MBS=1 .contiguous() is a no-op view, so the two calls clobber each other's saved tensors.
+        # clone() gives each loss its own buffer.
+        output_tensor = core_model.compute_language_model_loss(labels, logits.transpose(0, 1).clone(memory_format=torch.contiguous_format))
         output_tensor = output_tensor[masked_indices] / p_mask[masked_indices]
         loss_mask = masked_indices
 
@@ -211,7 +214,7 @@ class DGPTStep:
         dlm_loss_weight = getattr(self.config, "dlm_loss_weight", 1.0)
 
         ar_output_tensor = core_model.compute_language_model_loss(
-            labels_causal, causal_logits.transpose(0, 1).contiguous()
+            labels_causal, causal_logits.transpose(0, 1).clone(memory_format=torch.contiguous_format)
         )
         num_tokens_ar = labels_causal.numel()
 
