@@ -93,6 +93,16 @@ _CS1 = {**_P9, "precision": "bf16_with_fp8_current_scaling_mixed", "set": _CS_SE
 _CS2 = {**_CS1, "set": {**_CS_SET, "mixed_precision.first_last_layers_bf16": False}}  # every layer FP8 (MXFP8 coverage)
 _CS3 = {**_CS2, "set": {**_CS2["set"], "mixed_precision.fp8_param_gather": True}}  # + FP8 param storage/gather
 
+# Saturate HBM: FP8 current scaling peaks at 111 GB at MBS 2 (19 GB under MXFP8), so try MBS 4 without recompute.
+# Submit with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (less fragmentation at high occupancy).
+_CS4 = {**_CS3, "mbs": 4}
+_CS5 = {**_CS3, "mbs": 4, "set": {**_CS3["set"],  # + BF16 Adam moments (-8 GB in llada-v1-bf16-optimizer)
+    "optimizer.use_precision_aware_optimizer": True,
+    "optimizer.main_grads_dtype": torch.bfloat16,
+    "optimizer.exp_avg_dtype": torch.bfloat16,
+    "optimizer.exp_avg_sq_dtype": torch.bfloat16,
+}}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -106,6 +116,8 @@ PRESETS = {
     "p7_mbs4": _P7,
     "p8_cudagraph_te": _P8,
     "p9_fp8_attention": _P9,
+    "cs4_fp8cs_mbs4": _CS4,
+    "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
     "cs2_fp8cs_all_layers": _CS2,
     "cs3_fp8cs_all_layers_fp8_params": _CS3,
