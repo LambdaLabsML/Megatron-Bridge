@@ -8,6 +8,8 @@ Stacked on NVIDIA's `v0.7.1` tag, each branch on the one before it:
 - `dllm/v0.7.1-fixes`: DGPTStep loss-buffer fix; Megatron-LM submodule pinned to 0a558ef7f (MCore in NeMo 26.10.01).
 - `dllm/llada-mdlm`: `MDLMStep`, the LLaDA masked-diffusion training step (`src/megatron/bridge/diffusion/models/common/mdlm_step.py`).
 - `dllm/baseline`: this folder (launchers, FLOP accounting, results).
+- `llada-v0-param-optimization`: config-only tuning on 4x B200, 831 -> 1,597 TFLOP/s/GPU. See
+  [README-param-optimization.md](README-param-optimization.md).
 - `dllm/opt-NN-<name>`: one optimization per branch, stacked; review each with a PR against the branch below it
   (base repository LambdaLabsML/Megatron-Bridge, never NVIDIA-NeMo).
 - `lambda/dllm`: integration branch with the best combination so far.

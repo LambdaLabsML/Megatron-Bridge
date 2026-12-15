@@ -39,11 +39,21 @@ All on ml-16-b200-node-002. Activation recompute is off in every row (it was alr
 | p3_dp_overlap | 43290 | overlap grad reduce + param gather, average_in_collective | 1/4 | 2 | 48.65 | 1108.3 | 1247.1 | 1.50x | 21,552 | 167.5 |
 | p4_fusions | 43291 | apply_rope_fusion + bias_activation_fusion (SwiGLU) | 1/4 | 2 | 40.30 | 1338.1 | 1505.7 | 1.81x | 26,020 | 141.4 |
 | p5_lmhead_mxfp8 | 43292 | fp8_output_proj (LM head GEMM in MXFP8) | 1/4 | 2 | 39.35 | 1370.3 | 1542.0 | 1.86x | 26,646 | 145.6 |
-| p6_bf16_grad_reduce | 43293 | grad_reduce_in_fp32=False (numerics change) | 1/4 | 2 | 39.12 | 1378.6 | **1551.3** | 1.87x | 26,807 | 129.6 |
+| p6_bf16_grad_reduce | 43293 | grad_reduce_in_fp32=False (numerics change) | 1/4 | 2 | 39.12 | 1378.6 | 1551.3 | 1.87x | 26,807 | 129.6 |
+| p9_fp8_attention | 43303 | p6 + fp8_dot_product_attention (numerics change) | 1/4 | 2 | 38.00 | 1419.1 | **1596.9** | 1.92x | 27,595 | 130.0 |
+
+Side branches (not in the cumulative line):
+
+| preset | job | change | step s | corrected TF/GPU | peak mem GB | result |
+|---|---|---|---|---|---|---|
+| p4a_rope_fusion_only | 43299 | p3 + apply_rope_fusion | 42.83 | 1416.7 | 167.2 | +13.6% vs p3 |
+| p4b_swiglu_fusion_only | 43300 | p3 + bias_activation_fusion | 46.04 | 1317.9 | 141.7 | +5.7% vs p3 |
+| p7_mbs4 | 43298 | p6 + MBS 4 | - | - | OOM (168 of 178 GB at OOM) | does not fit |
+| p8_cudagraph_te | 43304 | p6 + TE CUDA graphs, whole layer (7 iters, median 5-7; iter 4 = capture) | 39.32 | 1543.3 | 138.5 | -0.5% vs p6, not adopted |
 
 Llama 3 8B published reference: 1,519 TF/GPU (Megatron's causal count, which is exact for an AR model).
-p5 (no numerics change vs baseline) = 1.015x, p6 = 1.021x that number on corrected (true) model FLOPs.
-Smoke 43282 (p6, 1 GPU, 8 layers): 1537.7 corrected, 70.6 GB.
+p5 (no numerics change vs baseline) = 1.015x, p6 = 1.021x, p9 = 1.051x that number on corrected (true) model FLOPs.
+Smokes (1 GPU, 8 layers): p6 43282 1537.7, p8 43301 1527.7, p9 43302 1566.4 corrected TF/GPU.
 
 ## Scrapped
 Nemotron-Labs-Diffusion 8B (BF16 job 43064, 612 corrected TF/GPU): dropped 2026-12-14 because it is a hybrid
