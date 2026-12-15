@@ -83,3 +83,30 @@ with per-tensor FP8. BF16 moments save 8 GB but cost 0.15% and change optimizer 
 ## Scrapped
 Nemotron-Labs-Diffusion 8B (BF16 job 43064, 612 corrected TF/GPU): dropped 2026-12-14 because it is a hybrid
 (block diffusion + 1.0x AR loss over a doubled [x_t|x_0] sequence), not a pure dLLM.
+
+## llada-v1-fp8cs-mbs3-fused-mlp (2026-12-15) - MBS 3 and TE op-fuser MLP on FP8 current scaling (cs3 settings)
+4x B200, seq 8192. MBS 3 runs at GBS 516 (GBS must divide by 3 x DP 4); TF/GPU is a per-GPU rate, so it still compares.
+All runs with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.
+
+| preset | job | MBS | GBS | change | step s | corrected TF/GPU | vs cs4 (1615.2) | peak mem GB |
+|---|---|---|---|---|---|---|---|---|
+| cs6_fp8cs_mbs3 | 43370 | 3 | 516 | cs3 at MBS 3 | 37.96 | 1611.2 | -0.2% | 141.4 |
+| cs7_fp8cs_mbs3_fused_mlp | 43371 | 3 | 516 | cs6 + `model.use_transformer_engine_op_fuser` | 37.07 | **1649.7** | +2.1% | 141.4 |
+| cs8_fp8cs_mbs4_fused_mlp | 43372 | 4 | 512 | cs4 + `model.use_transformer_engine_op_fuser` | 36.81 | 1648.5 | +2.1% | 171.6 |
+
+- The op-fuser MLP is worth +2.1% under FP8 current scaling but was a wash under MXFP8 (llada-v1-te-fused-mlp t1, +0.1%).
+- MBS 3 and MBS 4 tie (within the ~0.2% run-to-run spread); MBS 3 uses 30 GB less, so cs7 is the pick.
+- Numerics unchanged: lm loss with vs without the fuser agrees to ~1e-4 relative at every iteration
+  (cs4 vs cs8: 12.55099/12.55139 ... 12.29084/12.29099; cs6 vs cs7: 12.56700/12.56665 ... 12.23993/12.24121).
+
+### Profile of cs4 (job 43369, GBS 32 = 2 micro-batches/rank, rank 0, `profile_summary.py`)
+| bucket | cs4 (FP8 CS, MBS 4) | p9 (MXFP8, MBS 2, job 43358) |
+|---|---|---|
+| GEMM | 43.1% | 38.5% |
+| attention (cuDNN FP8 SDPA) | 29.2% (bprop 516 ms vs fprop 187 ms) | 32.2% |
+| FP8 cast/transpose + amax | 8.2% (amax pass alone 2.9%) | 7.7% |
+| SwiGLU (unfused triton) | 5.5% | 5.2% |
+| RoPE | 2.7% | 2.6% |
+| idle on compute stream | 3.0% | 6.6% |
+MBS 4 halves the launch-gap idle time. The unfused triton SwiGLU kernels (5.5%) are what the TE op fuser
+removes in cs7/cs8. Attention backward is now the single largest item (21% of wall time).
