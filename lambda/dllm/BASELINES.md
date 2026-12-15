@@ -70,6 +70,16 @@ Throughput is a wash (+0.6%, just over noise) even with the LM head back in BF16
 19 GB less than MXFP8 p9 (MXFP8 keeps row- and column-wise quantized copies plus block scales).
 Smoke 43331 (cs2, 1 GPU, 8 layers): 1500.0.
 
+### MBS 4 (use the freed HBM for a larger micro-batch)
+| preset | job | change | step s | corrected TF/GPU | vs p9 (1596.9) | peak mem GB |
+|---|---|---|---|---|---|---|
+| cs4_fp8cs_mbs4 | 43359 | cs3 at MBS 4 | 37.57 | **1615.2** | +1.1% | 171.6 |
+| cs5_fp8cs_bf16_moments_mbs4 | 43360 | cs4 + BF16 Adam moments / main grads | 37.62 | 1612.7 | +1.0% | 163.6 |
+
+MBS 4 adds ~0.6% on top of cs3 (fewer, larger GEMM/attention launches; 64 -> 32 micro-batches per step).
+MXFP8 p9 at MBS 4 does not fit even with BF16 moments (job 43361, OOM at 175.7 GB), so this is only reachable
+with per-tensor FP8. BF16 moments save 8 GB but cost 0.15% and change optimizer numerics, so cs4 is the pick.
+
 ## Scrapped
 Nemotron-Labs-Diffusion 8B (BF16 job 43064, 612 corrected TF/GPU): dropped 2026-12-14 because it is a hybrid
 (block diffusion + 1.0x AR loss over a doubled [x_t|x_0] sequence), not a pure dLLM.
