@@ -55,6 +55,21 @@ Llama 3 8B published reference: 1,519 TF/GPU (Megatron's causal count, which is 
 p5 (no numerics change vs baseline) = 1.015x, p6 = 1.021x, p9 = 1.051x that number on corrected (true) model FLOPs.
 Smokes (1 GPU, 8 layers): p6 43282 1537.7, p8 43301 1527.7, p9 43302 1566.4 corrected TF/GPU.
 
+## llada-v1-fp8-current-scaling (2026-12-15) - side comparison, NOT precision-matched to the MXFP8 Llama reference
+Per-tensor FP8 current scaling (`bf16_with_fp8_current_scaling_mixed`, e4m3 fwd / e5m2 bwd) with every p9 setting
+except `fp8_output_proj` (MXFP8-only, so the LM head runs in BF16 here). 4x B200, MBS 2, GBS 512, seq 8192.
+p9 reference: 1596.9 (job 43303) and 1593.2 (job 43333, with timers): run-to-run spread ~0.2%.
+
+| preset | job | change | step s | corrected TF/GPU | vs p9 (1596.9) | peak mem GB |
+|---|---|---|---|---|---|---|
+| cs1_fp8cs_recipe | 43339 | recipe as-is: first and last layer in BF16 | 38.73 | 1566.6 | -1.9% | 112.7 |
+| cs2_fp8cs_all_layers | 43340 | every layer FP8 (same coverage as MXFP8) | 37.80 | 1605.2 | +0.5% | 111.2 |
+| cs3_fp8cs_all_layers_fp8_params | 43341 | + FP8 param storage / gather | 37.78 | **1606.2** | +0.6% | 111.2 |
+
+Throughput is a wash (+0.6%, just over noise) even with the LM head back in BF16; the real difference is memory:
+19 GB less than MXFP8 p9 (MXFP8 keeps row- and column-wise quantized copies plus block scales).
+Smoke 43331 (cs2, 1 GPU, 8 layers): 1500.0.
+
 ## Scrapped
 Nemotron-Labs-Diffusion 8B (BF16 job 43064, 612 corrected TF/GPU): dropped 2026-12-14 because it is a hybrid
 (block diffusion + 1.0x AR loss over a doubled [x_t|x_0] sequence), not a pure dLLM.
