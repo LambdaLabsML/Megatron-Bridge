@@ -22,6 +22,7 @@ from megatron.bridge import AutoBridge
 from megatron.bridge.diffusion.conversion.llada15 import llada15_bridge  # noqa: F401  (registers LLaDAModelLM with AutoBridge)
 from megatron.bridge.diffusion.models.common.mdlm_step import MDLMStep
 from megatron.bridge.diffusion.recipes.nemotron_labs_diffusion.ar_to_dlm import _nemotron_labs_diffusion_common
+from megatron.bridge.training.mixed_precision import get_mixed_precision_config
 from megatron.bridge.training.pretrain import pretrain
 from megatron.bridge.training.utils.omegaconf_utils import (
     apply_overrides,
@@ -34,16 +35,74 @@ from megatron.bridge.utils.common_utils import get_rank_safe
 logger = logging.getLogger(__name__)
 
 
+# Named parameter presets for the llada-v0-param-optimization sweep. Config knobs only: no math or
+# kernel-code changes. Each preset is cumulative on the one before it. Once a preset has been
+# measured, never edit it; add a new one instead (BASELINES.md records which job measured which).
+# "tp"/"mbs" pick the layout; "set" holds dotted attributes applied to the ConfigContainer after the
+# recipe is built (mixed_precision.* is applied to the precision recipe, which is what pushes the
+# value into model/ddp/optimizer at validate time). GBS 512 and seq 8192 are fixed for every preset.
+_P0 = {"tp": 4, "mbs": 1, "set": {}}  # job 43279: recipe layout, 831 corrected TF/GPU
+_P1 = {"tp": 1, "mbs": 1, "set": {}}  # DP4, no tensor parallelism
+_P2 = {**_P1, "mbs": 2}  # Llama 3 8B B200 published MBS
+_P3 = {
+    **_P2,
+    "set": {
+        **_P2["set"],
+        # DP comm overlap (Llama 3 8B low-precision recipe values)
+        "ddp.overlap_grad_reduce": True,
+        "ddp.overlap_param_gather": True,
+        "ddp.average_in_collective": True,
+        "ddp.align_param_gather": True,
+    },
+}
+_P4 = {
+    **_P3,
+    "set": {
+        **_P3["set"],
+        # existing fused kernels, switched on by config: fused RoPE, fused SwiGLU
+        "model.apply_rope_fusion": True,
+        "model.bias_activation_fusion": True,
+    },
+}
+_P5 = {**_P4, "set": {**_P4["set"], "model.fp8_output_proj": True}}  # LM head GEMM in MXFP8 (TE)
+_P6 = {**_P5, "set": {**_P5["set"], "mixed_precision.grad_reduce_in_fp32": False}}  # bf16 grad reduce
+
+PRESETS = {
+    "p0_baseline": _P0,
+    "p1_tp1": _P1,
+    "p2_tp1_mbs2": _P2,
+    "p3_dp_overlap": _P3,
+    "p4_fusions": _P4,
+    "p5_lmhead_mxfp8": _P5,
+    "p6_bf16_grad_reduce": _P6,
+}
+
+
+def _apply_preset(cfg, preset) -> None:
+    for path, value in preset["set"].items():
+        obj = cfg
+        *parents, leaf = path.split(".")
+        for name in parents:
+            obj = getattr(obj, name)
+        if not hasattr(obj, leaf):
+            raise AttributeError(f"preset key {path!r} does not exist on {type(obj).__name__}")
+        setattr(obj, leaf, value)
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--hf-path", required=True)
-    p.add_argument("--tp", type=int, default=4)
-    p.add_argument("--mbs", type=int, default=1)
+    p.add_argument("--preset", default="p0_baseline", choices=sorted(PRESETS))
+    p.add_argument("--tp", type=int, default=None, help="override the preset's TP")
+    p.add_argument("--mbs", type=int, default=None, help="override the preset's MBS")
     p.add_argument("--gbs", type=int, default=512)
     p.add_argument("--seq", type=int, default=8192)
     p.add_argument("--precision", default="bf16_with_mxfp8_mixed")
     p.add_argument("--mask-token-id", type=int, default=126336)
     args, cli_overrides = p.parse_known_args()
+    preset = PRESETS[args.preset]
+    args.tp = preset["tp"] if args.tp is None else args.tp
+    args.mbs = preset["mbs"] if args.mbs is None else args.mbs
 
     def provider():
         prov = AutoBridge.from_hf_pretrained(args.hf_path, trust_remote_code=True).to_megatron_provider(
@@ -69,8 +128,10 @@ def main() -> None:
         eval_interval=5000,
         save_interval=5000,
         tokenizer_model=None,  # NullTokenizer; vocab set below
-        precision_config=args.precision,
+        # Object, not the recipe name, so presets/overrides can reach mixed_precision.* fields.
+        precision_config=get_mixed_precision_config(args.precision),
     )
+    _apply_preset(cfg, preset)
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     # LLaDA is bidirectional: never build/ship the dataset's causal mask (MDLMStep passes attention_mask=None).
     cfg.dataset.skip_getting_attention_mask_from_dataset = True
@@ -80,6 +141,7 @@ def main() -> None:
         merged = parse_hydra_overrides(merged, cli_overrides)
     apply_overrides(cfg, OmegaConf.to_container(merged, resolve=True), excluded)
     if get_rank_safe() == 0:
+        print(f"preset={args.preset} tp={args.tp} mbs={args.mbs} set={preset['set']}", flush=True)
         cfg.print_yaml()
 
     pretrain(config=cfg, forward_step_func=MDLMStep(mask_token_id=args.mask_token_id))
