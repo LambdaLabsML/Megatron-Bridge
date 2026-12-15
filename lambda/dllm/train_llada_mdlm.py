@@ -103,6 +103,11 @@ _CS5 = {**_CS3, "mbs": 4, "set": {**_CS3["set"],  # + BF16 Adam moments (-8 GB i
     "optimizer.exp_avg_sq_dtype": torch.bfloat16,
 }}
 
+# Between MBS 2 and 4 (llada-v1-fp8cs-mbs3-fused-mlp). MBS 3 needs GBS divisible by 3*DP=12: run it at GBS 516.
+_CS6 = {**_CS3, "mbs": 3}
+_CS7 = {**_CS6, "set": {**_CS6["set"], "model.use_transformer_engine_op_fuser": True}}  # + TE op-fuser MLP
+_CS8 = {**_CS4, "set": {**_CS4["set"], "model.use_transformer_engine_op_fuser": True}}  # cs4 + TE op-fuser MLP
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -117,6 +122,9 @@ PRESETS = {
     "p8_cudagraph_te": _P8,
     "p9_fp8_attention": _P9,
     "cs4_fp8cs_mbs4": _CS4,
+    "cs6_fp8cs_mbs3": _CS6,
+    "cs7_fp8cs_mbs3_fused_mlp": _CS7,
+    "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
     "cs2_fp8cs_all_layers": _CS2,
