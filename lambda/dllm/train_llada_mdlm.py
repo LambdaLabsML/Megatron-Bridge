@@ -66,6 +66,10 @@ _P4 = {
 }
 _P5 = {**_P4, "set": {**_P4["set"], "model.fp8_output_proj": True}}  # LM head GEMM in MXFP8 (TE)
 _P6 = {**_P5, "set": {**_P5["set"], "mixed_precision.grad_reduce_in_fp32": False}}  # bf16 grad reduce
+# Attribution for p4 (+20.7%): each fusion alone on top of p3.
+_P4A = {**_P3, "set": {**_P3["set"], "model.apply_rope_fusion": True}}
+_P4B = {**_P3, "set": {**_P3["set"], "model.bias_activation_fusion": True}}
+_P7 = {**_P6, "mbs": 4}  # p6 peaked at 130 GB with MBS 2
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -75,6 +79,9 @@ PRESETS = {
     "p4_fusions": _P4,
     "p5_lmhead_mxfp8": _P5,
     "p6_bf16_grad_reduce": _P6,
+    "p4a_rope_fusion_only": _P4A,
+    "p4b_swiglu_fusion_only": _P4B,
+    "p7_mbs4": _P7,
 }
 
 

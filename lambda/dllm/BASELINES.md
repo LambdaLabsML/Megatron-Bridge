@@ -26,6 +26,25 @@ Stack: NeMo 26.10.01, Bridge v0.7.1 + branch `dllm/llada-mdlm` (MDLMStep 6983bb4
 Non-model settings come from the generic dLLM pretrain builder: distributed optimizer, grad reduce fp32,
 grad/param-gather overlap off, TE fused CE, no recompute, no CUDA graphs. Launcher: `scripts/baseline_llada.sbatch`.
 
+## llada-v0-param-optimization (config-only sweep, 4xB200, GBS 512, seq 8192, MXFP8)
+Branch `llada-v0-param-optimization`. Presets in `train_llada_mdlm.py` (`PRESETS`), each cumulative on the
+row above; no math or kernel-code changes. 5 iterations, median of iterations 3-5 (43283 used 7, median 4-7).
+All on ml-16-b200-node-002. Activation recompute is off in every row (it was already off in the recipe).
+
+| preset | job | change | TP/DP | MBS | step s | Megatron TF/GPU | corrected TF/GPU | vs p0 | tok/s/GPU | peak mem GB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| p0_baseline | 43279 | recipe layout | 4/1 | 1 | 73.02 | 738.5 | 831.0 | 1.00x | 14,360 | 53.6 |
+| p1_tp1 | 43283 | no tensor parallelism | 1/4 | 1 | 49.26 | 1094.8 | 1231.9 | 1.48x | 21,287 | 121.0 |
+| p2_tp1_mbs2 | 43289 | MBS 2 | 1/4 | 2 | 48.68 | 1107.6 | 1246.4 | 1.50x | 21,538 | 167.5 |
+| p3_dp_overlap | 43290 | overlap grad reduce + param gather, average_in_collective | 1/4 | 2 | 48.65 | 1108.3 | 1247.1 | 1.50x | 21,552 | 167.5 |
+| p4_fusions | 43291 | apply_rope_fusion + bias_activation_fusion (SwiGLU) | 1/4 | 2 | 40.30 | 1338.1 | 1505.7 | 1.81x | 26,020 | 141.4 |
+| p5_lmhead_mxfp8 | 43292 | fp8_output_proj (LM head GEMM in MXFP8) | 1/4 | 2 | 39.35 | 1370.3 | 1542.0 | 1.86x | 26,646 | 145.6 |
+| p6_bf16_grad_reduce | 43293 | grad_reduce_in_fp32=False (numerics change) | 1/4 | 2 | 39.12 | 1378.6 | **1551.3** | 1.87x | 26,807 | 129.6 |
+
+Llama 3 8B published reference: 1,519 TF/GPU (Megatron's causal count, which is exact for an AR model).
+p5 (no numerics change vs baseline) = 1.015x, p6 = 1.021x that number on corrected (true) model FLOPs.
+Smoke 43282 (p6, 1 GPU, 8 layers): 1537.7 corrected, 70.6 GB.
+
 ## Scrapped
 Nemotron-Labs-Diffusion 8B (BF16 job 43064, 612 corrected TF/GPU): dropped 2026-12-14 because it is a hybrid
 (block diffusion + 1.0x AR loss over a doubled [x_t|x_0] sequence), not a pure dLLM.
