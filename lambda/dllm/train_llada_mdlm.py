@@ -108,6 +108,10 @@ _CS6 = {**_CS3, "mbs": 3}
 _CS7 = {**_CS6, "set": {**_CS6["set"], "model.use_transformer_engine_op_fuser": True}}  # + TE op-fuser MLP
 _CS8 = {**_CS4, "set": {**_CS4["set"], "model.use_transformer_engine_op_fuser": True}}  # cs4 + TE op-fuser MLP
 
+# Fuse QKV split + RoPE into one TE kernel each way (llada-v1-fused-qkv-rope). Backward writes one dQKV buffer,
+# removing the SplitWithSizesBackward concat copy.
+_CS9 = {**_CS7, "set": {**_CS7["set"], "model.fused_single_qkv_rope": True}}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -124,6 +128,7 @@ PRESETS = {
     "cs4_fp8cs_mbs4": _CS4,
     "cs6_fp8cs_mbs3": _CS6,
     "cs7_fp8cs_mbs3_fused_mlp": _CS7,
+    "cs9_fp8cs_mbs3_fused_mlp_qkv_rope": _CS9,
     "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
