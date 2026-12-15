@@ -1,0 +1,52 @@
+#!/bin/bash
+# LLaDA-8B masked-diffusion (MDLM) throughput baseline on one node.
+#   NGPU=4 sbatch --gpus-per-node=4 scripts/baseline_llada.sbatch                 # baseline: TP4, GBS512, seq 8192, MXFP8
+#   NGPU=1 TP=1 GBS=8 ITERS=10 LAYERS=8 sbatch -J dllm-llada-smoke --gpus-per-node=1 scripts/baseline_llada.sbatch
+# Pass variables via the shell environment, never `sbatch --export=` (jobs get held on this cluster).
+#SBATCH -J dllm-llada
+#SBATCH -p b200_1
+#SBATCH -N 1
+#SBATCH --ntasks-per-node=1
+#SBATCH --gpus-per-node=4
+#SBATCH --cpus-per-task=48
+#SBATCH -t 01:00:00
+#SBATCH -o /data/dj-dllms-optimization/logs/%x-%j.out
+
+NGPU=${NGPU:-4}
+TP=${TP:-4}
+GBS=${GBS:-512}
+SEQ=${SEQ:-8192}
+ITERS=${ITERS:-7}            # 1-3 compile/warmup, 4-7 steady state. Throughput run, not training.
+PREC=${PREC:-bf16_with_mxfp8_mixed}
+HFDIR=$(ls -d /data/dj-dllms-optimization/hf/hub/models--GSAI-ML--LLaDA-8B-Base/snapshots/* | head -1)
+RUN=/data/dj-dllms-optimization/runs/llada8b_g${NGPU}_tp${TP}_gbs${GBS}_s${SEQ}_${PREC}${LAYERS:+_L$LAYERS}_${SLURM_JOB_ID}
+mkdir -p $RUN
+
+OVERRIDES=(
+  train.train_iters=$ITERS
+  train.eval_iters=0
+  checkpoint.save=null
+  checkpoint.load=null
+  logger.log_interval=1
+  logger.tensorboard_dir=$RUN/tb
+)
+[ -n "${LAYERS:-}" ] && OVERRIDES+=( model.num_layers=$LAYERS )   # smoke only
+OVERRIDES+=( ${EXTRA:-} )
+
+echo "job=$SLURM_JOB_ID node=$(hostname) ngpu=$NGPU tp=$TP gbs=$GBS seq=$SEQ prec=$PREC iters=$ITERS run=$RUN"
+echo "overrides: ${OVERRIDES[*]}"
+
+srun --container-image=/data/dj-dllms-optimization/containers/nemo_26.10.01.sqsh \
+     --container-mounts=/data:/data --no-container-mount-home \
+     bash -c "
+source /data/dj-dllms-optimization/Megatron-Bridge-v0.7.1/lambda/dllm/env.sh
+export HF_HUB_OFFLINE=1
+cd \$MB && echo bridge=\$(git rev-parse --short HEAD) branch=\$(git branch --show-current) mcore=\$(git -C 3rdparty/Megatron-LM rev-parse --short HEAD) && cd $RUN
+python -m torch.distributed.run --nproc_per_node=$NGPU /data/dj-dllms-optimization/Megatron-Bridge-v0.7.1/lambda/dllm/train_llada_mdlm.py \
+  --hf-path $HFDIR --tp $TP --mbs 1 --gbs $GBS --seq $SEQ --precision $PREC ${OVERRIDES[*]}
+"
+rc=$?
+python3 /data/dj-dllms-optimization/Megatron-Bridge-v0.7.1/lambda/dllm/dllm_flops.py --mode mdlm --config $HFDIR/config.json \
+  --seq $SEQ ${LAYERS:+--layers $LAYERS} --log /data/dj-dllms-optimization/logs/${SLURM_JOB_NAME}-${SLURM_JOB_ID}.out \
+  --ngpu $NGPU --gbs $GBS --skip 3 | tee $RUN/summary.txt
+exit $rc
