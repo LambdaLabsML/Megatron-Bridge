@@ -70,6 +70,20 @@ _P6 = {**_P5, "set": {**_P5["set"], "mixed_precision.grad_reduce_in_fp32": False
 _P4A = {**_P3, "set": {**_P3["set"], "model.apply_rope_fusion": True}}
 _P4B = {**_P3, "set": {**_P3["set"], "model.bias_activation_fusion": True}}
 _P7 = {**_P6, "mbs": 4}  # p6 peaked at 130 GB with MBS 2
+# CUDA graphs: TE per-layer graphs over the whole transformer layer (cuda_graph_modules=[]), the
+# implementation NVIDIA's GB200 recipes use; TE graphs require the TE RNG tracker.
+_P8 = {
+    **_P6,
+    "set": {
+        **_P6["set"],
+        "model.cuda_graph_impl": "transformer_engine",
+        "model.cuda_graph_modules": [],
+        "model.use_te_rng_tracker": True,
+        "rng.te_rng_tracker": True,
+    },
+}
+# FP8 core attention (numerics change: Q/K/V and the attention GEMMs run in FP8 instead of BF16).
+_P9 = {**_P6, "set": {**_P6["set"], "mixed_precision.fp8_dot_product_attention": True}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -82,6 +96,8 @@ PRESETS = {
     "p4a_rope_fusion_only": _P4A,
     "p4b_swiglu_fusion_only": _P4B,
     "p7_mbs4": _P7,
+    "p8_cudagraph_te": _P8,
+    "p9_fp8_attention": _P9,
 }
 
 
