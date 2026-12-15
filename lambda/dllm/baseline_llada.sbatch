@@ -18,7 +18,8 @@ NGPU=${NGPU:-4}
 PRESET=${PRESET:-p0_baseline}
 GBS=${GBS:-512}
 SEQ=${SEQ:-8192}
-ITERS=${ITERS:-7}            # 1-3 compile/warmup, 4-7 steady state. Throughput run, not training.
+ITERS=${ITERS:-5}            # throughput ablation, not training: iter 1 = warmup, step time is flat from iter 2 (<0.1% spread)
+SKIP=${SKIP:-2}              # iterations excluded from the steady-state median (iters 3-5 measured)
 PREC=${PREC:-bf16_with_mxfp8_mixed}
 HFDIR=$(ls -d /data/dj-dllms-optimization/hf/hub/models--GSAI-ML--LLaDA-8B-Base/snapshots/* | head -1)
 RUN=/data/dj-dllms-optimization/runs/llada8b_${PRESET}_g${NGPU}${TP:+_tp$TP}${MBS:+_mbs$MBS}_gbs${GBS}_s${SEQ}_${PREC}${LAYERS:+_L$LAYERS}_${SLURM_JOB_ID}
@@ -50,5 +51,5 @@ python -m torch.distributed.run --nproc_per_node=$NGPU /data/dj-dllms-optimizati
 rc=$?
 python3 /data/dj-dllms-optimization/Megatron-Bridge-v0.7.1/lambda/dllm/dllm_flops.py --mode mdlm --config $HFDIR/config.json \
   --seq $SEQ ${LAYERS:+--layers $LAYERS} --log /data/dj-dllms-optimization/logs/${SLURM_JOB_NAME}-${SLURM_JOB_ID}.out \
-  --ngpu $NGPU --gbs $GBS --skip 3 | tee $RUN/summary.txt
+  --ngpu $NGPU --gbs $GBS --skip $SKIP | tee $RUN/summary.txt
 exit $rc
