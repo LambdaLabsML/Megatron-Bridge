@@ -14,6 +14,9 @@
 #SBATCH -t 01:00:00
 #SBATCH -o /data/dj-dllms-optimization/logs/%x-%j.out
 
+# MB: which checkout (git worktree) to run; set it to run a branch other than the main checkout's.
+export MB=${MB:-/data/dj-dllms-optimization/Megatron-Bridge-v0.7.1}
+BRANCH=$(git -C $MB branch --show-current)
 NGPU=${NGPU:-4}
 PRESET=${PRESET:-p0_baseline}
 GBS=${GBS:-512}
@@ -22,7 +25,7 @@ ITERS=${ITERS:-5}            # throughput ablation, not training: iter 1 = warmu
 SKIP=${SKIP:-2}              # iterations excluded from the steady-state median (iters 3-5 measured)
 PREC=${PREC:-bf16_with_mxfp8_mixed}
 HFDIR=$(ls -d /data/dj-dllms-optimization/hf/hub/models--GSAI-ML--LLaDA-8B-Base/snapshots/* | head -1)
-RUN=/data/dj-dllms-optimization/runs/llada8b_${PRESET}_g${NGPU}${TP:+_tp$TP}${MBS:+_mbs$MBS}_gbs${GBS}_s${SEQ}_${PREC}${LAYERS:+_L$LAYERS}_${SLURM_JOB_ID}
+RUN=/data/dj-dllms-optimization/runs/${BRANCH//\//_}/llada8b_${PRESET}_g${NGPU}${TP:+_tp$TP}${MBS:+_mbs$MBS}_gbs${GBS}_s${SEQ}_${PREC}${LAYERS:+_L$LAYERS}_${SLURM_JOB_ID}
 mkdir -p $RUN
 
 OVERRIDES=(
@@ -36,20 +39,20 @@ OVERRIDES=(
 [ -n "${LAYERS:-}" ] && OVERRIDES+=( model.num_layers=$LAYERS )   # smoke only
 OVERRIDES+=( ${EXTRA:-} )
 
-echo "job=$SLURM_JOB_ID node=$(hostname) ngpu=$NGPU preset=$PRESET tp=${TP:-preset} mbs=${MBS:-preset} gbs=$GBS seq=$SEQ prec=$PREC iters=$ITERS run=$RUN"
+echo "job=$SLURM_JOB_ID node=$(hostname) branch=$BRANCH mb=$MB ngpu=$NGPU preset=$PRESET tp=${TP:-preset} mbs=${MBS:-preset} gbs=$GBS seq=$SEQ prec=$PREC iters=$ITERS run=$RUN"
 echo "overrides: ${OVERRIDES[*]}"
 
 srun --container-image=/data/dj-dllms-optimization/containers/nemo_26.10.01.sqsh \
      --container-mounts=/data:/data --no-container-mount-home \
      bash -c "
-source /data/dj-dllms-optimization/Megatron-Bridge-v0.7.1/lambda/dllm/env.sh
+source $MB/lambda/dllm/env.sh
 export HF_HUB_OFFLINE=1
-cd \$MB && echo bridge=\$(git rev-parse --short HEAD) branch=\$(git branch --show-current) mcore=\$(git -C 3rdparty/Megatron-LM rev-parse --short HEAD) && cd $RUN
-python -m torch.distributed.run --nproc_per_node=$NGPU /data/dj-dllms-optimization/Megatron-Bridge-v0.7.1/lambda/dllm/train_llada_mdlm.py \
+cd \$MB && echo bridge=\$(git rev-parse --short HEAD) branch=\$(git branch --show-current) mcore=\$(git -C \$MCORE rev-parse --short HEAD) mcore_dirty=\$(git -C \$MCORE status --short --untracked-files=no | wc -l) && cd $RUN
+python -m torch.distributed.run --nproc_per_node=$NGPU $MB/lambda/dllm/train_llada_mdlm.py \
   --hf-path $HFDIR --preset $PRESET ${TP:+--tp $TP} ${MBS:+--mbs $MBS} --gbs $GBS --seq $SEQ --precision $PREC ${OVERRIDES[*]}
 "
 rc=$?
-python3 /data/dj-dllms-optimization/Megatron-Bridge-v0.7.1/lambda/dllm/dllm_flops.py --mode mdlm --config $HFDIR/config.json \
+python3 $MB/lambda/dllm/dllm_flops.py --mode mdlm --config $HFDIR/config.json \
   --seq $SEQ ${LAYERS:+--layers $LAYERS} --log /data/dj-dllms-optimization/logs/${SLURM_JOB_NAME}-${SLURM_JOB_ID}.out \
   --ngpu $NGPU --gbs $GBS --skip $SKIP | tee $RUN/summary.txt
 exit $rc
