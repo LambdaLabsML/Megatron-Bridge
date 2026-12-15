@@ -130,3 +130,50 @@ Remaining standalone FP8 work by caller (ms per profiled step):
 - FP8 attention input: torch.cat of q,k,v (11.8) + amax (7.9) + cast (8.5) in TE `combine_and_quantize`
   (q, k, v arrive as separate tensors, layout sbhd_sbhd_sbhd, so TE concatenates before quantizing)
 - QKV split backward concat (12.5): removed by cs9.
+
+## llada-v1-attention-backward (2026-12-15) - Triton RoPE + FP8 quantize, attention-backward investigation
+
+### cs10: Triton fused RoPE + amax + FP8 cast for the attention input (`lambda/dllm/rope_fp8.py`)
+Replaces TE fused QKV RoPE -> torch.cat(q,k,v) -> amax -> cast (~13 B/element of HBM traffic) with a RoPE+amax pass
+and a RoPE+cast pass (~5 B/element); TE DotProductAttention receives FP8 Q/K/V (its "input is FP8" path), with
+bf16_backward=True, and the backward reuses TE's fused QKV RoPE backward. Installed from the launcher (`rope_fp8: True`
+in the preset); MCore is untouched.
+
+Unit test (`test_rope_fp8.py`, 1 B200, S 8192, B 3, H 32, D 128):
+- per-tensor scale bit-identical to TE; 82 of 302M FP8 bytes differ (last-ulp sin/cos)
+- attention output rel diff vs stock 1.8e-4, dQKV rel diff 3.4e-4 (stock vs stock: 0, fresh DPA module per run)
+- RoPE + quantize: 0.846 ms stock -> 0.270 ms (5.6 TB/s); RoPE + attention fwd+bwd: 9.045 -> 8.703 ms (-3.8%)
+
+| run | job | GPUs / layers | step s | corrected TF/GPU | change | lm loss iter 1 / 8 |
+|---|---|---|---|---|---|---|
+| cs9 smoke | 43399 | 1 / 8, GBS 24 | 2.10 | 1569.4 | - | 12.10223 / 12.33829 |
+| cs10 smoke | 43400 | 1 / 8, GBS 24 | 2.06 | 1606.4 | +2.4% | 12.10574 / 12.33780 |
+4-GPU full-model runs (cs10 43392, cs9 repeat 43393, cs10 + NVTE_DPA_FP8DS_REDUCE_AMAX=0 43394) were queued behind
+other users' jobs on node-002 at the time of writing; node-001 still hangs in prolog (probe 43398).
+
+### Attention backward: what the knobs can and cannot do (`attn_bench.py`, `cudnn_fp8_bwd_engines.py`, 1 B200)
+Attention only, S 8192, B 3, H 32, D 128, bidirectional (job 43391), ms per call:
+
+| setting | fwd | bwd | bwd/fwd | bwd kernels |
+|---|---|---|---|---|
+| FP8 current scaling (cs9 default) | 2.65 | **5.67** | 2.14 | fp8 bprop kernel0 2.85 + kernel1 2.35 |
+| NVTE_DPA_FP8_RECIPE=DelayedScaling | 2.57 | 5.78 | 2.25 | same two kernels |
+| NVTE_DPA_FP8CS_O_in_F16=0 | 2.74 | 5.66 | 2.06 | same; extra O cast in fwd |
+| NVTE_FP8_DPA_BWD=0 (FP8 fwd, BF16 bwd) | 2.87 | 7.04 | 2.45 | one f16 bprop kernel 6.29 |
+| NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 | 2.61 | 5.61 | 2.15 | same |
+| MXFP8 attention | 2.66 | 6.83 | 2.57 | mxfp8 kernel0 3.47 + kernel1 3.10 |
+| BF16 attention | 2.75 | 7.25 | 2.64 | one f16 bprop kernel 7.03 + fp32 dQ convert |
+
+- The FP8 current-scaling backward is already the fastest option; no env knob improves it.
+- cuDNN 9.26.1 offers exactly one execution plan for the FP8 SDPA backward at this shape (heuristics A, B, FALLBACK):
+  engine 5, TILE_M 3, TILE_N 2, TILE_CGA_M 0, KERNEL_CFG 2, STREAM_K 0, STAGES 2 (job 43395).
+- Knob sweep around it (jobs 43396, 43397): only TILE_CGA_M {0,1}, KERNEL_CFG {0,2}, STREAM_K {0,1}, STAGES {1,2}
+  build; all 16 combinations land within 5.65-5.82 ms (the heuristic config 5.68, best 5.65 = noise) with
+  bit-identical dQ/dK/dV. The plan TE picks is the tuned optimum of the kernel that exists.
+- The FP8 backward is two kernels (as in cuDNN's open-source MXFP8 d256 reference: a dK/dV kernel and a dQ kernel),
+  versus one kernel with FP32 atomic dQ for BF16. Further gains need a different kernel design, not knobs.
+- The bwd/fwd ratio of 2.8 in the GBS 24 training profile (2 micro-batches) overstates the kernel: half of those
+  backward passes overlap the DP gradient all-reduce, which a 43-micro-batch step does only once.
+- The training profile also shows 64 x 0.2 ms NCCL all-reduces inside _LayerNormLinearBackward plus 68 small ones in
+  forward: TE's delayed-scaling amax reduction for the attention S/dP quantizers, run per layer per micro-batch on
+  the compute stream (a cross-GPU sync each time). Job 43394 tests NVTE_DPA_FP8DS_REDUCE_AMAX=0 (local S/dP amax).
