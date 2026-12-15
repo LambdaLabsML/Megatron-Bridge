@@ -85,6 +85,14 @@ _P8 = {
 # FP8 core attention (numerics change: Q/K/V and the attention GEMMs run in FP8 instead of BF16).
 _P9 = {**_P6, "set": {**_P6["set"], "mixed_precision.fp8_dot_product_attention": True}}
 
+# --- llada-v1-fp8-current-scaling: per-tensor FP8 current scaling instead of MXFP8 (side comparison). ---
+# Breaks the MXFP8 precision match with the Llama reference; NVIDIA publishes Llama 3 8B FP8-CS at 1,576 TF/GPU.
+# fp8_output_proj is MXFP8-only, so it is dropped. "precision" overrides --precision.
+_CS_SET = {k: v for k, v in _P9["set"].items() if k != "model.fp8_output_proj"}
+_CS1 = {**_P9, "precision": "bf16_with_fp8_current_scaling_mixed", "set": _CS_SET}  # recipe as-is: layers 1 and 32 in BF16
+_CS2 = {**_CS1, "set": {**_CS_SET, "mixed_precision.first_last_layers_bf16": False}}  # every layer FP8 (MXFP8 coverage)
+_CS3 = {**_CS2, "set": {**_CS2["set"], "mixed_precision.fp8_param_gather": True}}  # + FP8 param storage/gather
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -98,6 +106,9 @@ PRESETS = {
     "p7_mbs4": _P7,
     "p8_cudagraph_te": _P8,
     "p9_fp8_attention": _P9,
+    "cs1_fp8cs_recipe": _CS1,
+    "cs2_fp8cs_all_layers": _CS2,
+    "cs3_fp8cs_all_layers_fp8_params": _CS3,
 }
 
 
@@ -124,6 +135,7 @@ def main() -> None:
     p.add_argument("--mask-token-id", type=int, default=126336)
     args, cli_overrides = p.parse_known_args()
     preset = PRESETS[args.preset]
+    args.precision = preset.get("precision", args.precision)
     args.tp = preset["tp"] if args.tp is None else args.tp
     args.mbs = preset["mbs"] if args.mbs is None else args.mbs
 
