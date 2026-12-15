@@ -112,6 +112,9 @@ _CS8 = {**_CS4, "set": {**_CS4["set"], "model.use_transformer_engine_op_fuser": 
 # removing the SplitWithSizesBackward concat copy.
 _CS9 = {**_CS7, "set": {**_CS7["set"], "model.fused_single_qkv_rope": True}}
 
+# Triton RoPE + FP8 quantize of Q/K/V for TE FP8 attention (lambda/dllm/rope_fp8.py); needs cs9's fused_single_qkv_rope.
+_CS10 = {**_CS9, "rope_fp8": True}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -129,6 +132,7 @@ PRESETS = {
     "cs6_fp8cs_mbs3": _CS6,
     "cs7_fp8cs_mbs3_fused_mlp": _CS7,
     "cs9_fp8cs_mbs3_fused_mlp_qkv_rope": _CS9,
+    "cs10_fp8cs_mbs3_rope_fp8_triton": _CS10,
     "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
@@ -192,6 +196,10 @@ def main() -> None:
         precision_config=get_mixed_precision_config(args.precision),
     )
     _apply_preset(cfg, preset)
+    if preset.get("rope_fp8"):
+        import rope_fp8  # lambda/dllm/rope_fp8.py (script dir is on sys.path)
+
+        rope_fp8.install()
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     # LLaDA is bidirectional: never build/ship the dataset's causal mask (MDLMStep passes attention_mask=None).
     cfg.dataset.skip_getting_attention_mask_from_dataset = True
