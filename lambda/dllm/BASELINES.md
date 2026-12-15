@@ -110,3 +110,23 @@ All runs with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.
 | idle on compute stream | 3.0% | 6.6% |
 MBS 4 halves the launch-gap idle time. The unfused triton SwiGLU kernels (5.5%) are what the TE op fuser
 removes in cs7/cs8. Attention backward is now the single largest item (21% of wall time).
+
+## llada-v1-fused-qkv-rope (2026-12-15) - fuse QKV split + RoPE (`model.fused_single_qkv_rope`) on cs7
+4x B200, MBS 3, GBS 516, seq 8192, PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.
+
+| preset | job | change | step s | corrected TF/GPU | vs cs7 repeat | peak mem GB |
+|---|---|---|---|---|---|---|
+| cs7_fp8cs_mbs3_fused_mlp (repeat) | 43380 | same-session reference (first run 43371: 1649.7) | 37.08 | 1649.4 | - | 141.4 |
+| cs9_fp8cs_mbs3_fused_mlp_qkv_rope | 43378 | + `model.fused_single_qkv_rope` | 36.93 | **1655.7** | +0.4% | 141.4 |
+| cs9 + NVTE_NORM_FWD/BWD_USE_CUDNN=1 | 43379 | + cuDNN RMSNorm kernels (env) | 36.93 | 1655.8 | +0.4% (norm knob: no effect) | 141.4 |
+
+lm loss of cs9 is bit-identical to cs7 at every iteration (12.56665 ... 12.24121); the cuDNN-norm run differs at 1e-5.
+
+### Profile of cs7 (job 43377, GBS 24 = 2 micro-batches/rank, rank 0), before the RoPE fusion
+GEMM 44.0%, attention 30.0% (bprop 398 ms vs fprop 139 ms of 1,792 ms), FP8 cast + amax 11.4%, RoPE 2.8%,
+copies 2.0%, elementwise 1.9%, RMSNorm 1.7%, idle 3.9%. SwiGLU is now inside TE's `cast_fp8_gated` kernel (71 ms).
+Remaining standalone FP8 work by caller (ms per profiled step):
+- gradient quantization in backward (amax pass + cast) for Linear / LayerNormLinear / fused-MLP dgrad inputs: ~53
+- FP8 attention input: torch.cat of q,k,v (11.8) + amax (7.9) + cast (8.5) in TE `combine_and_quantize`
+  (q, k, v arrive as separate tensors, layout sbhd_sbhd_sbhd, so TE concatenates before quantizing)
+- QKV split backward concat (12.5): removed by cs9.
