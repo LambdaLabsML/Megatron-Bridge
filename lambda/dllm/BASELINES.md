@@ -148,8 +148,22 @@ Unit test (`test_rope_fp8.py`, 1 B200, S 8192, B 3, H 32, D 128):
 |---|---|---|---|---|---|---|
 | cs9 smoke | 43399 | 1 / 8, GBS 24 | 2.10 | 1569.4 | - | 12.10223 / 12.33829 |
 | cs10 smoke | 43400 | 1 / 8, GBS 24 | 2.06 | 1606.4 | +2.4% | 12.10574 / 12.33780 |
-4-GPU full-model runs (cs10 43392, cs9 repeat 43393, cs10 + NVTE_DPA_FP8DS_REDUCE_AMAX=0 43394) were queued behind
-other users' jobs on node-002 at the time of writing; node-001 still hangs in prolog (probe 43398).
+
+4-GPU full model (TP1 x DP4, MBS 3, GBS 516, seq 8192, 5 iters, median of iters 3-5; peak mem 141.4 GB for all):
+
+| run | job | step s (min-max) | Megatron TF/GPU | corrected TF/GPU | vs cs9 | lm loss iter 1 / 5 |
+|---|---|---|---|---|---|---|
+| cs9 repeat | 43393 | 36.99 (36.94-37.00) | 1469.4 | 1653.5 | - | 12.56665 / 12.24121 |
+| cs10 (Triton RoPE+FP8) | 43392 | 36.18 (36.14-36.19) | 1502.0 | 1690.2 | +2.2% | 12.56691 / 12.23943 |
+| cs10 + `NVTE_DPA_FP8DS_REDUCE_AMAX=0` (env) | 43394 | 35.79 (35.78-35.80) | 1518.6 | 1708.8 | +3.3% | 12.56778 / 12.24100 |
+| **cs11** (same, via preset `env`) | 43408 | 35.72 (35.71-35.74) | 1521.5 | **1712.1** | **+3.5%** | 12.56778 / 12.24100 |
+
+cs9 repeat matches the original cs9 (43378, 1655.7) within 0.1%. cs11 losses are bit-identical to 43394, so the
+preset sets the flag correctly. TE reads `NVTE_DPA_FP8DS_REDUCE_AMAX` at import, before the preset is known, so
+`_apply_preset_env` also sets TE's module global `_dpa_fp8ds_reduce_amax`.
+REDUCE_AMAX=0 removes the per-layer, per-micro-batch DP all-reduce of the S/dP delayed-scaling amax (see below);
+each rank then scales S/dP from its own amax history. Q/K/V/O/dO/dQKV keep current scaling, and loss over 5 iters
+stays within 2e-3 of cs9 (random-init noise level; same seed differs at 1e-4 between cs9 and cs10 already).
 
 ### Attention backward: what the knobs can and cannot do (`attn_bench.py`, `cudnn_fp8_bwd_engines.py`, 1 B200)
 Attention only, S 8192, B 3, H 32, D 128, bidirectional (job 43391), ms per call:
@@ -176,4 +190,5 @@ Attention only, S 8192, B 3, H 32, D 128, bidirectional (job 43391), ms per call
   backward passes overlap the DP gradient all-reduce, which a 43-micro-batch step does only once.
 - The training profile also shows 64 x 0.2 ms NCCL all-reduces inside _LayerNormLinearBackward plus 68 small ones in
   forward: TE's delayed-scaling amax reduction for the attention S/dP quantizers, run per layer per micro-batch on
-  the compute stream (a cross-GPU sync each time). Job 43394 tests NVTE_DPA_FP8DS_REDUCE_AMAX=0 (local S/dP amax).
+  the compute stream (a cross-GPU sync each time). Turning it off (NVTE_DPA_FP8DS_REDUCE_AMAX=0, cs11) gives +1.3%
+  over cs10 on 4 GPUs (jobs 43394, 43408).

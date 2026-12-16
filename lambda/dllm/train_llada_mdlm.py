@@ -115,6 +115,11 @@ _CS9 = {**_CS7, "set": {**_CS7["set"], "model.fused_single_qkv_rope": True}}
 # Triton RoPE + FP8 quantize of Q/K/V for TE FP8 attention (lambda/dllm/rope_fp8.py); needs cs9's fused_single_qkv_rope.
 _CS10 = {**_CS9, "rope_fp8": True}
 
+# cs10 without the per-layer, per-micro-batch DP all-reduce of the delayed-scaling amax that TE keeps for the
+# attention-internal S/dP tensors (~0.2 ms each, on the compute stream). Each rank scales S/dP from its own amax;
+# Q/K/V/O/dO/dQKV stay current-scaled. 4-GPU: 1690.2 -> 1708.8 corrected TF/GPU (jobs 43392/43394), loss matches.
+_CS11 = {**_CS10, "env": {"NVTE_DPA_FP8DS_REDUCE_AMAX": "0"}}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -133,12 +138,25 @@ PRESETS = {
     "cs7_fp8cs_mbs3_fused_mlp": _CS7,
     "cs9_fp8cs_mbs3_fused_mlp_qkv_rope": _CS9,
     "cs10_fp8cs_mbs3_rope_fp8_triton": _CS10,
+    "cs11_fp8cs_rope_fp8_local_dpa_amax": _CS11,
     "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
     "cs2_fp8cs_all_layers": _CS2,
     "cs3_fp8cs_all_layers_fp8_params": _CS3,
 }
+
+
+def _apply_preset_env(preset) -> None:
+    """Set a preset's env vars. TE is already imported here, so also update module globals it read at import."""
+    import os
+
+    env = preset.get("env", {})
+    os.environ.update(env)
+    if "NVTE_DPA_FP8DS_REDUCE_AMAX" in env:
+        from transformer_engine.pytorch.attention.dot_product_attention import dot_product_attention as te_dpa
+
+        te_dpa._dpa_fp8ds_reduce_amax = env["NVTE_DPA_FP8DS_REDUCE_AMAX"] == "1"
 
 
 def _apply_preset(cfg, preset) -> None:
@@ -196,6 +214,7 @@ def main() -> None:
         precision_config=get_mixed_precision_config(args.precision),
     )
     _apply_preset(cfg, preset)
+    _apply_preset_env(preset)
     if preset.get("rope_fp8"):
         import rope_fp8  # lambda/dllm/rope_fp8.py (script dir is on sys.path)
 
