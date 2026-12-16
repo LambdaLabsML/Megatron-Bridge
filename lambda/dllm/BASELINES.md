@@ -10,6 +10,21 @@ sequence, LLaDA loss (CE on masked tokens / p_mask, normalised by batch*seq). Ra
 TFLOP/s/GPU "corrected" = Megatron's formula conventions with bidirectional attention (n^2 pairs instead of
 the causal n^2/2 Megatron counts): x1.125 at seq 8192. MFU quoted vs BF16 2.25 PF and FP8/MXFP8 4.5 PF dense.
 
+FLOP accounting check (2026-12-16), B = batch, L = layers, S = seq, H = hidden (= heads x head_dim = 4096):
+- Megatron-Bridge `training/utils/flop_utils.py` (standard MHA branch, no window) counts core attention as
+  `seqlen_sum * 3*2*L * (q_proj * S/2 * 2)` = 6*B*L*S^2*H: the causal (AR) count. LLaDA's provider has no FLOP
+  override, so the logged "Megatron TF/GPU" uses it.
+- LLaDA runs TE attention with no_mask (bidirectional; the rank-0 dlogit check confirms it), so the true core
+  attention is 12*B*L*S^2*H. `dllm_flops.py` computes "corrected" with that term; every other term is Megatron's
+  (QKV+O, 3 SwiGLU GEMMs, logits over all S tokens, fwd+bwd = 3x fwd, 2 FLOPs/MAC; embeddings/norms/softmax not
+  counted). Logits over all tokens are right for MDLM: MDLMStep calls the model with labels=tokens for every
+  position and weights the per-token CE by mask afterwards; one forward over S tokens per sample.
+- Per sample at S 8192: linear 3.685e14, attention 1.056e14 bidirectional (22.3% of the total) vs 5.28e13
+  causal. Factor 1.12528 (32 layers), 1.10605 (8-layer smokes).
+- Recomputed from first principles (GBS x FLOPs / step time / GPUs): cs11 43408 1712.0 (table 1712.1; Megatron
+  1521.4 vs logged 1521.5), p0 43279 831.0 (table 831.0). The Llama 3 8B reference (1,519) is an AR model, for
+  which Megatron's causal count is the correct one.
+
 ## AR reference (published, not run here)
 Megatron-Bridge perf archive, 25.11 NeMo container, DGX-B200: Llama 3 8B, 8 GPUs, FP8-MX, GBS 128, MBS 2,
 seq 8192, TP/PP/CP 1, GA 8 -> 29,521 tok/s/GPU, **1,519 TFLOP/s/GPU** (FP8-CS: 1,576).
