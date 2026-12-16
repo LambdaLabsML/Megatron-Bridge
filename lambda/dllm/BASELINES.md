@@ -322,6 +322,22 @@ Losses match cs14 within 6.6e-4 over 8 iterations, grad norms within 0.3%. Open 
 uses an initial amax(dS) of 1.0; dO amax + cast are two passes (~0.15 ms/call) that could fold into the dPsum
 preprocess; the FP8 kernel still uses the BF16 tile/stage configuration (FP8 halves smem per stage).
 
+### Profile of cs18 (job 43482, GBS 48 = 4 micro-batches/rank, rank 0, one step = 3,366 ms, `profile_summary.py`)
+| group | ms | % of step | notes |
+|---|---|---|---|
+| GEMMs (all FP8, incl. LM head) | 1,404 | 41.7% | forward (TN) ~452, dgrad (NN) ~506, wgrad (NT) ~439; ~3.0 PFLOP/s = 68% of FP8 dense peak |
+| attention backward, FA4 FP8 main kernel | 747 | 22.2% | 5.84 ms/call (4.65 ms on an idle single GPU: clocks under full load); largest single kernel |
+| attention forward, cuDNN FP8 | 275 | 8.2% | 2.15 ms/call |
+| attention bwd pre/post (dPsum, dQ convert) | 37 | 1.1% | |
+| FP8 casts / amax (TE quantize, SwiGLU+cast, RoPE+FP8) | 362 | 10.8% | gated SwiGLU cast 140, 1D casts 116, amax 48, RoPE amax+cast 38 |
+| RoPE backward | 65 | 1.9% | |
+| RMSNorm fwd+bwd | 59 | 1.8% | |
+| torch elementwise / reduce | 63 | 1.9% | MDLM masking, FA4 scale vectors, grad bookkeeping |
+| memory ops, optimizer, CE, other | 55 | 1.6% | Adam 14 (4-micro-batch window over-weights per-step work) |
+| GPU idle on the compute stream | 300 | 8.9% | launch gaps + host syncs (masked-logit gather) + step boundary |
+
+Attention is 31.5% of the step for 23% of the FLOPs (1.2 PFLOP/s, 27% of FP8 peak) while GEMMs run at 68%.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
