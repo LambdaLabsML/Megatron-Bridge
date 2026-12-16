@@ -124,6 +124,11 @@ _CS11 = {**_CS10, "env": {"NVTE_DPA_FP8DS_REDUCE_AMAX": "0"}}
 # Same loss/gradients; skips ~half of the BF16 LM-head GEMMs and CE. FLOPs: dllm_flops.py --masked-logits.
 _CS13 = {**_CS11, "masked_logits": True}
 
+# LM head (vocabulary projection) in FP8 under the active recipe, here per-tensor current scaling
+# (llada-v1-fp8-lm-head). MCore only builds its TE LM head (TELMHeadColumnParallelLinear) for MXFP8
+# (fp8_output_proj is validated as MXFP8-only), so _enable_fp8_lm_head() widens that gate from Bridge code.
+_CS14 = {**_CS13, "fp8_lm_head": True}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -144,6 +149,7 @@ PRESETS = {
     "cs10_fp8cs_mbs3_rope_fp8_triton": _CS10,
     "cs11_fp8cs_rope_fp8_local_dpa_amax": _CS11,
     "cs13_cs11_masked_logits": _CS13,
+    "cs14_cs13_fp8_lm_head": _CS14,
     "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
@@ -173,6 +179,24 @@ def _apply_preset(cfg, preset) -> None:
         if not hasattr(obj, leaf):
             raise AttributeError(f"preset key {path!r} does not exist on {type(obj).__name__}")
         setattr(obj, leaf, value)
+
+
+def _enable_fp8_lm_head() -> None:
+    """Build the LM head as TE's FP8 linear for any FP8 recipe, not only MXFP8 (MCore is not modified).
+
+    GPTModel picks TELMHeadColumnParallelLinear when megatron.core.fp8_utils.is_mxfp8_output_proj_active(config)
+    is true (gpt_model.py imports the name; the TE class re-imports it from fp8_utils to validate). Both
+    references are replaced with a check that only needs FP8 enabled. The TE head runs its GEMMs under
+    get_fp8_context(config), i.e. the configured recipe.
+    """
+    import megatron.core.fp8_utils as fp8_utils
+    import megatron.core.models.gpt.gpt_model as gpt_model
+
+    def fp8_lm_head_active(config) -> bool:
+        return bool(getattr(config, "fp8", False))
+
+    fp8_utils.is_mxfp8_output_proj_active = fp8_lm_head_active
+    gpt_model.is_mxfp8_output_proj_active = fp8_lm_head_active
 
 
 def main() -> None:
@@ -220,6 +244,8 @@ def main() -> None:
     )
     _apply_preset(cfg, preset)
     _apply_preset_env(preset)
+    if preset.get("fp8_lm_head"):
+        _enable_fp8_lm_head()
     if preset.get("rope_fp8"):
         import rope_fp8  # lambda/dllm/rope_fp8.py (script dir is on sys.path)
 
@@ -233,7 +259,8 @@ def main() -> None:
         merged = parse_hydra_overrides(merged, cli_overrides)
     apply_overrides(cfg, OmegaConf.to_container(merged, resolve=True), excluded)
     if get_rank_safe() == 0:
-        print(f"preset={args.preset} tp={args.tp} mbs={args.mbs} set={preset['set']}", flush=True)
+        print(f"preset={args.preset} tp={args.tp} mbs={args.mbs} set={preset['set']}"
+              f" masked_logits_only={bool(preset.get('masked_logits'))}", flush=True)
         cfg.print_yaml()
 
     pretrain(config=cfg, forward_step_func=MDLMStep(mask_token_id=args.mask_token_id,

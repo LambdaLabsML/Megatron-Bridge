@@ -139,8 +139,13 @@ def _masked_logits_ce(*, hidden_states, output_layer, output_weight, labels, con
     """GPTModel output_processor: logits + CE at masked positions only; returns per-token CE [b, s]."""
     sel = context  # bool [s, b]
     assert not getattr(output_layer, "sequence_parallel", False), "masked_logits_only needs the full sequence (no SP)"
-    h = hidden_states[sel].unsqueeze(1)  # [s, b, h] -> [n, 1, h]
-    logits, _ = output_layer(h, weight=output_weight, runtime_gather_output=runtime_gather_output)
+    h = hidden_states[sel]  # [s, b, h] -> [n, h]
+    n = h.shape[0]
+    pad = -n % 16  # FP8 GEMMs (TE LM head) need the row count divisible by 16; zero rows, sliced off below
+    if pad:
+        h = torch.cat([h, h.new_zeros(pad, h.shape[1])])
+    logits, _ = output_layer(h.unsqueeze(1), weight=output_weight, runtime_gather_output=runtime_gather_output)
+    logits = logits[:n]
     logits = scale_logits(logits)
     lab = labels.transpose(0, 1)[sel].unsqueeze(0)  # [1, n]; the loss transposes it to [n, 1] like the logits
     ce = compute_language_model_loss(lab, logits)  # [1, n]

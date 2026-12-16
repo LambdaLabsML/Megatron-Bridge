@@ -93,6 +93,8 @@ def main():
     frac_re = re.compile(r"masked frac: ([\d.E+-]+)")
     rows, pending_tf, fracs = [], None, {}
     for line in open(a.log, errors="ignore"):
+        if "masked_logits_only=True" in line:
+            a.masked_logits = True  # the run says so itself, whatever the preset is called
         u = util_re.search(line)
         if u:
             pending_tf = float(u.group(1)); continue
