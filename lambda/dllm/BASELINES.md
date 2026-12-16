@@ -338,6 +338,60 @@ preprocess; the FP8 kernel still uses the BF16 tile/stage configuration (FP8 hal
 
 Attention is 31.5% of the step for 23% of the FLOPs (1.2 PFLOP/s, 27% of FP8 peak) while GEMMs run at 68%.
 
+## llada-v1-fp8-cast-fuse (2026-12-16) - delayed scaling for the linears, attention stays current scaling (cs20/cs21)
+Per-tensor current scaling runs an amax pass before every cast (TE amax kernel + compute-scale + cast; RMSNorm and
+dSwiGLU write BF16 first). TE DelayedScaling casts with the scale from the amax history and records the new amax
+in the same kernel, so those passes go away: RMSNorm and dSwiGLU write FP8 directly. cs20 runs the model under
+Bridge's `bf16_with_fp8_delayed_scaling_mixed` (HYBRID, history 1024, max) and keeps attention (rope_fp8 + FP8 DPA
++ FA4 FP8 backward) on current scaling through a nested Float8CurrentScaling autocast around the RoPE+quantize
+function and TE DotProductAttention (`attn_cs_nested.py`). linear_qkv/linear_proj follow the outer delayed recipe,
+which also keeps their FP8 parameters consistent. Activation/grad amaxes are rank-local (`tp_only_amax_red`, TP 1);
+FP8 weights still reduce amax over DP when cast from the master weights. cs21 = cs20 with a 16-step amax history.
+
+4x B200, GBS 516, 30 iterations, median of iterations 5-30, same session:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) | loss at iter 10 / 20 / 30 |
+|---|---|---|---|---|---|
+| cs18 rerun | 43498 | 33.61 | 31,441 | 1770.7 | 11.6609 / 11.2194 / 11.1013 |
+| cs20 = cs18 + delayed scaling (history 1024) | 43499 | 32.23 | 32,787 (+4.3%) | 1846.6 | 11.7432 / 11.2432 / 11.1084 |
+| **cs21 = cs20, amax history 16** | 43500 | **32.35** | **32,662 (+3.9%)** | **1839.6** | 11.7401 / 11.2362 / **11.1000** |
+
+8-iteration pair earlier in the session: cs18 43486 33.66 s / 31,399 vs cs20 43491 32.44 s / 32,579 (+3.8%).
+
+Convergence: delayed scaling starts with unit scales, so the first gradients are quantized before any amax is
+recorded (iteration-1 grad norm 30.7 vs 32.0 for the same weights and data) and both delayed runs trail cs18 by
+about one iteration early on. With history 1024 the gap is 0.082 at iteration 10, 0.024 at 20 and 0.007 at 30.
+With history 16 it is 0.079 / 0.017 / -0.001: cs21 is back on cs18's loss curve by iteration 27.
+
+Steady micro-batch (backward of micro-batch 1 + forward of 2, rank 0; cs18 job 43482 vs cs20 job 43494, GBS 48):
+
+| group | cs18 ms | % | cs20 ms | % |
+|---|---|---|---|---|
+| GEMMs | 348.2 | 45.9 | 346.2 | 48.0 |
+| FA4 FP8 bwd main / pre+post | 186.4 / 9.2 | 24.6 / 1.2 | 185.3 / 9.2 | 25.7 / 1.3 |
+| attention fwd (cuDNN FP8) | 72.0 | 9.5 | 72.9 | 10.1 |
+| FP8 casts / amax | 87.4 | 11.5 | 61.1 | 8.5 |
+| RoPE bwd | 16.4 | 2.2 | 16.4 | 2.3 |
+| RMSNorm | 15.0 | 2.0 | 8.1 | 1.1 |
+| torch elementwise | 15.4 | 2.0 | 15.2 | 2.1 |
+| other | 3.7 | 0.5 | 3.6 | 0.5 |
+| idle | 5.7 | 0.7 | 4.6 | 0.6 |
+| micro-batch | 758.7 | | 722.0 (-4.8%) | |
+
+Gone under delayed scaling: the dSwiGLU amax + cast pair (122 + 260 us per layer per micro-batch), 3 of 7
+hidden-size casts and 4 of 5 amax passes per layer; the SwiGLU/dSwiGLU gated cast drops 548 -> 467 us.
+Profile caveat: the profiled step 3 at GBS 48 still grows the caching allocator (one aten::empty in the logits'
+SliceBackward0 blocks the CPU 0.15 s in cs18 and 1.6 s in cs20), so whole-step idle there (8.9% / 42%) is a
+start-up artifact. The full GBS-516 run has 0 allocator retries (job 43486, `DLLM_ALLOC_STATS=1` on
+llada-v1-idle-alloc), and steady micro-batches are under 1% idle.
+
+Tried in the same round, not adopted (local branches):
+- llada-v1-fa4-bwd-tune (cs19): FA4 FP8 bwd with a 2-stage dO pipeline is 4.835 vs 5.01 ms on one idle GPU, but
+  33.64 vs 33.66 s in training (job 43488). The GPUs run power-capped (DCGM: ~985 W peaks, power slowdown flagged),
+  so better overlap inside one kernel does not shorten the step; removing bytes/ops does.
+- llada-v1-attn-fwd: FA4 FP8 forward sweep (ex2 emulation frequency, 2-CTA, registers): best 1.90 ms, the same as
+  cuDNN's FP8 forward kernel (1.85-1.98 ms).
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -357,7 +411,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs11 + local attention amax | 43408 | 516 | 35.72 | 29,585 | 2.06x | 1712.1 |
 | cs13 + masked logits | 43452 | 516 | 34.65 | 30,498 | 2.12x | 1717.8 (masked-logit count) |
 | cs14 + FP8 LM head | 43453 | 516 | 34.14 | 30,955 | 2.16x | 1743.7 (masked-logit count) |
-| **cs18 + single-pass FA4 FP8 attention backward** | 43480 | 516 | 33.62 | **31,432** | **2.19x** | 1770.4 (masked-logit count) |
+| cs18 + single-pass FA4 FP8 attention backward | 43480 | 516 | 33.62 | 31,432 | 2.19x | 1770.4 (masked-logit count) |
+| **cs21 + delayed scaling for linears (amax history 16)** | 43500 | 516 | 32.35 | **32,662** | **2.27x** | 1839.6 (masked-logit count) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),

@@ -49,7 +49,7 @@ source $MB/lambda/dllm/env.sh
 export HF_HUB_OFFLINE=1
 ${EXTRA_PYTHONPATH:+export PYTHONPATH=$EXTRA_PYTHONPATH:\$PYTHONPATH}
 cd \$MB && echo bridge=\$(git rev-parse --short HEAD) branch=\$(git branch --show-current) mcore=\$(git -C \$MCORE rev-parse --short HEAD) mcore_dirty=\$(git -C \$MCORE status --short --untracked-files=no | wc -l) && cd $RUN
-python -m torch.distributed.run --nproc_per_node=$NGPU $MB/lambda/dllm/train_llada_mdlm.py \
+python -m torch.distributed.run --nproc_per_node=$NGPU ${MASTER_PORT:+--master_port=$MASTER_PORT} $MB/lambda/dllm/train_llada_mdlm.py \
   --hf-path $HFDIR --preset $PRESET ${TP:+--tp $TP} ${MBS:+--mbs $MBS} --gbs $GBS --seq $SEQ --precision $PREC ${OVERRIDES[*]}
 "
 rc=$?

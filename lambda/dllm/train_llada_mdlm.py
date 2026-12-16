@@ -133,6 +133,22 @@ _CS14 = {**_CS13, "fp8_lm_head": True}
 # fa4_fp8_bwd.patch) instead of cuDNN's two-kernel FP8 bprop. Needs EXTRA_PYTHONPATH=<patched flash_attn dir>.
 _CS18 = {**_CS14, "fa4_fp8_bwd": True}
 
+# cs18 with TE DelayedScaling for the linears / SwiGLU / LM head (llada-v1-fp8-cast-fuse): each cast takes its scale
+# from the amax history and records the new amax in the same kernel, so the separate amax pass that per-tensor
+# current scaling runs before every cast goes away. Attention (rope_fp8 + FP8 DPA + FA4 FP8 bwd) stays on current
+# scaling via a nested autocast (attn_cs_nested.py). Activation/grad amaxes are rank-local (tp_only_amax_red; TP=1)
+# instead of a DP all-reduce per layer per micro-batch; FP8 weights still reduce amax over DP when cast from the
+# master weights. Recipe: Bridge's bf16_with_fp8_delayed_scaling_mixed (HYBRID, history 1024, max).
+_CS20 = {
+    **_CS18,
+    "precision": "bf16_with_fp8_delayed_scaling_mixed",
+    "set": {**_CS18["set"], "model.tp_only_amax_red": True},
+    "attn_cs_nested": True,
+}
+# cs20 with a 16-step amax history (Bridge's delayed recipe keeps 1024): scales follow the shrinking early-training
+# gradients instead of the largest amax of the last 1024 micro-batches.
+_CS21 = {**_CS20, "set": {**_CS20["set"], "mixed_precision.fp8_amax_history_len": 16}}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -155,6 +171,8 @@ PRESETS = {
     "cs13_cs11_masked_logits": _CS13,
     "cs14_cs13_fp8_lm_head": _CS14,
     "cs18_cs14_fa4_fp8_bwd": _CS18,
+    "cs20_cs18_delayed_scaling": _CS20,
+    "cs21_cs20_amax_hist16": _CS21,
     "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
@@ -259,6 +277,10 @@ def main() -> None:
         import fa4_fp8_bwd  # lambda/dllm/fa4_fp8_bwd.py
 
         fa4_fp8_bwd.install()
+    if preset.get("attn_cs_nested"):
+        import attn_cs_nested  # lambda/dllm/attn_cs_nested.py; wraps what rope_fp8.install() patched
+
+        attn_cs_nested.install()
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     # LLaDA is bidirectional: never build/ship the dataset's causal mask (MDLMStep passes attention_mask=None).
     cfg.dataset.skip_getting_attention_mask_from_dataset = True
