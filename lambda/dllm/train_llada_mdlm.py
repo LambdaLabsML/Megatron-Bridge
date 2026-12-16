@@ -149,6 +149,10 @@ _CS20 = {
 # gradients instead of the largest amax of the last 1024 micro-batches.
 _CS21 = {**_CS20, "set": {**_CS20["set"], "mixed_precision.fp8_amax_history_len": 16}}
 
+# cs21 + Triton SwiGLU / dSwiGLU fused with the delayed-scaling FP8 cast (llada-v1-swiglu-fp8; swiglu_fp8.py):
+# bit-identical output to TE's cast_fp8_gated_kernel, 228 vs 324 us forward and 380 vs 420 us backward (1 B200).
+_CS22 = {**_CS21, "swiglu_fp8": True}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -173,6 +177,7 @@ PRESETS = {
     "cs18_cs14_fa4_fp8_bwd": _CS18,
     "cs20_cs18_delayed_scaling": _CS20,
     "cs21_cs20_amax_hist16": _CS21,
+    "cs22_cs21_triton_swiglu": _CS22,
     "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
@@ -281,6 +286,10 @@ def main() -> None:
         import attn_cs_nested  # lambda/dllm/attn_cs_nested.py; wraps what rope_fp8.install() patched
 
         attn_cs_nested.install()
+    if preset.get("swiglu_fp8"):
+        import swiglu_fp8  # lambda/dllm/swiglu_fp8.py
+
+        swiglu_fp8.install()
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     # LLaDA is bidirectional: never build/ship the dataset's causal mask (MDLMStep passes attention_mask=None).
     cfg.dataset.skip_getting_attention_mask_from_dataset = True
