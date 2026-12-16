@@ -392,6 +392,25 @@ Tried in the same round, not adopted (local branches):
 - llada-v1-attn-fwd: FA4 FP8 forward sweep (ex2 emulation frequency, 2-CTA, registers): best 1.90 ms, the same as
   cuDNN's FP8 forward kernel (1.85-1.98 ms).
 
+## llada-v1-swiglu-fp8 (2026-12-16) - Triton SwiGLU / dSwiGLU fused with the FP8 delayed-scaling cast (cs22)
+Under cs21 the op-fuser MLP's activation is TE's cast_fp8_gated_kernel: 380 us forward / 517 us backward per layer
+per micro-batch in training (3.9 / 4.6 TB/s for 1.5 / 2.4 GB). `swiglu_fp8.py` swaps SwiGLU's `tex.swiglu` /
+`tex.dswiglu` for Triton kernels doing the same fp32 math and the same delayed-scaling cast (scale from the
+quantizer, saturate, one atomic amax per program, scale_inv = 1/scale), only for Float8Quantizer outputs.
+`test_swiglu_fp8.py` (job 43506, 1 B200, M 24576, F 12288): FP8 bytes, amax and scale_inv identical to TE;
+forward 228 vs 324 us (6.6 TB/s), backward 380 vs 420 us (6.4 TB/s) at BLOCK_M 8, BLOCK_N 1024, 8 warps.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating order in one session:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) |
+|---|---|---|---|---|
+| cs21 | 43508 | 32.47 | 32,548 | 1833.4 |
+| cs22 = cs21 + Triton SwiGLU | 43509 | 32.24 | 32,777 | 1846.3 |
+| cs21 | 43510 | 32.48 | 32,532 | 1832.4 |
+| **cs22** | 43511 | **32.23** | **32,785 (+0.7%)** | **1846.8** |
+
+Losses match cs21 to within run-to-run noise (<= 8e-4 over 10 iterations).
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -412,7 +431,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs13 + masked logits | 43452 | 516 | 34.65 | 30,498 | 2.12x | 1717.8 (masked-logit count) |
 | cs14 + FP8 LM head | 43453 | 516 | 34.14 | 30,955 | 2.16x | 1743.7 (masked-logit count) |
 | cs18 + single-pass FA4 FP8 attention backward | 43480 | 516 | 33.62 | 31,432 | 2.19x | 1770.4 (masked-logit count) |
-| **cs21 + delayed scaling for linears (amax history 16)** | 43500 | 516 | 32.35 | **32,662** | **2.27x** | 1839.6 (masked-logit count) |
+| cs21 + delayed scaling for linears (amax history 16) | 43500 | 516 | 32.35 | 32,662 | 2.27x | 1839.6 (masked-logit count) |
+| **cs22 + Triton SwiGLU/dSwiGLU + FP8 cast** | 43511 | 516 | 32.23 | **32,785** | **2.28x** | 1846.8 (masked-logit count) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
