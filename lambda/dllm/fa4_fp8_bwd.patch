@@ -1,0 +1,486 @@
+diff -ruN '--exclude=__pycache__' base/flash_attn/cute/flash_bwd_postprocess.py fp8bwd/flash_attn/cute/flash_bwd_postprocess.py
+--- base/flash_attn/cute/flash_bwd_postprocess.py	2026-12-16 13:23:37.646563590 +0000
++++ fp8bwd/flash_attn/cute/flash_bwd_postprocess.py	2026-12-16 13:52:04.545785478 +0000
+@@ -215,6 +215,7 @@
+         scale: cutlass.Float32,
+         mCuSeqlensQ: Optional[cute.Tensor],
+         mSeqUsedQ: Optional[cute.Tensor],
++        mScale: Optional[cute.Tensor] = None,  # FP8 prototype: extra device-side multiplier
+         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
+         stream: cuda.CUstream = None,
+     ):
+@@ -270,6 +271,7 @@
+             mCuSeqlensQ,
+             mSeqUsedQ,
+             scale,
++            mScale,
+             self.tiled_mma,
+             self.dQ_swapAB,
+             self.sdQaccum_layout,
+@@ -294,6 +296,7 @@
+         mCuSeqlensQ: Optional[cute.Tensor],
+         mSeqUsedQ: Optional[cute.Tensor],
+         scale: cutlass.Float32,
++        mScale: Optional[cute.Tensor],
+         tiled_mma: cute.TiledMma,
+         dQ_swapAB: cutlass.Constexpr,
+         sdQaccum_layout: cute.Layout,
+@@ -304,6 +307,8 @@
+         tile_sched_params: ParamsBase,
+         TileScheduler: cutlass.Constexpr[Callable],
+     ):
++        if const_expr(mScale is not None):
++            scale = scale * mScale[0]
+         # ///////////////////////////////////////////////////////////////////////////////
+         # Get shared memory buffer
+         # ///////////////////////////////////////////////////////////////////////////////
+diff -ruN '--exclude=__pycache__' base/flash_attn/cute/flash_bwd_sm100.py fp8bwd/flash_attn/cute/flash_bwd_sm100.py
+--- base/flash_attn/cute/flash_bwd_sm100.py	2026-12-16 13:23:37.642683128 +0000
++++ fp8bwd/flash_attn/cute/flash_bwd_sm100.py	2026-12-16 13:52:04.593727004 +0000
+@@ -37,6 +37,25 @@
+ from flash_attn.cute.softmax import apply_score_mod_inner, apply_score_mod_bwd_inner
+ from flash_attn.cute.block_sparsity import BlockSparseTensors
+ from flash_attn.cute.utils import AuxData
++
++
++def _fp8_sw64_smem_layout_a(tiled_mma, mma_tiler_mnk, dtype, num_stages):
++    """make_smem_layout_a for an MN-major 8-bit A operand, forcing the 64-byte swizzle atom.
++
++    FP8 prototype: the 2-CTA dS exchange copies half of sdS (tile_m // 2 columns) as one contiguous chunk, which
++    holds when the swizzle atom spans 64 elements along m (16-bit with SW128, or 8-bit with SW64), not 8-bit SW128.
++    """
++    a_smem_shape = tiled_mma.partition_shape_A(cute.dice(mma_tiler_mnk, (1, None, 1)))
++    atom = sm100_utils_basic.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.MN_SW64, dtype)
++    a_smem_shape = cute.append(a_smem_shape, num_stages)
++    return sm100_utils_basic.tile_to_mma_shape(atom, a_smem_shape, order=(2, 1, 3))
++
++
++def _fp8_sw64_smem_layout_epi_rowmajor(dtype, epi_tile, epi_stage):
++    """make_smem_layout_epi(ROW_MAJOR) with the 64-byte swizzle (K_SW64) atom, matching the A layout above."""
++    atom = sm100_utils_basic.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW64, dtype)
++    shape = cute.append(cute.product_each(cute.shape(epi_tile)), epi_stage)
++    return cute.tile_to_shape(atom, shape, order=(0, 1, 2))
+ from flash_attn.cute.block_sparse_utils import (
+     get_total_q_block_count_bwd,
+     get_block_sparse_iteration_info_bwd,
+@@ -383,12 +402,15 @@
+             self.Q_stage,
+         )
+         # dQ = dS @ K
+-        sdS_layout = sm100_utils_basic.make_smem_layout_a(
+-            self.tiled_mma_dQ,
+-            self.mma_tiler_dsk,
+-            self.ds_dtype,
+-            1,
+-        )
++        if const_expr(self.ds_dtype.width == 8 and self.use_2cta_instrs):
++            sdS_layout = _fp8_sw64_smem_layout_a(self.tiled_mma_dQ, self.mma_tiler_dsk, self.ds_dtype, 1)
++        else:
++            sdS_layout = sm100_utils_basic.make_smem_layout_a(
++                self.tiled_mma_dQ,
++                self.mma_tiler_dsk,
++                self.ds_dtype,
++                1,
++            )
+         self.sdS_layout = cute.slice_(sdS_layout, (None, None, None, 0))
+         sKt_layout = sm100_utils_basic.make_smem_layout_b(
+             self.tiled_mma_dQ,
+@@ -453,6 +475,7 @@
+         mdK: cute.Tensor,
+         mdV: cute.Tensor,
+         softmax_scale: Float32,
++        mFP8: Optional[cute.Tensor],
+         mCuSeqlensQ: Optional[cute.Tensor] = None,
+         mCuSeqlensK: Optional[cute.Tensor] = None,
+         mSeqUsedQ: Optional[cute.Tensor] = None,
+@@ -757,8 +780,12 @@
+         assert sdV_bytes <= sdO_alloc_bytes, "sdV doesn't fit in sdO storage allocation"
+         assert sdK_bytes <= sQ_alloc_bytes, "sdK doesn't fit in sQ storage allocation"
+         # 2-CTA: sdV reuses sV, sdK reuses sK
+-        sV_bytes = cute.size_in_bytes(self.v_dtype, self.sV_layout)
+-        sK_bytes = cute.size_in_bytes(self.k_dtype, self.sK_layout)
++        # FP8 prototype: sK/sV are 8-bit but are reused to stage the 16-bit dK/dV epilogue (2-CTA); size them
++        # for whichever is larger.
++        sK_alloc_elems = max(cute.cosize(self.sK_layout), -(-sdK_bytes // (self.k_dtype.width // 8)))
++        sV_alloc_elems = max(cute.cosize(self.sV_layout), -(-sdV_bytes // (self.v_dtype.width // 8)))
++        sV_bytes = sV_alloc_elems * (self.v_dtype.width // 8)
++        sK_bytes = sK_alloc_elems * (self.k_dtype.width // 8)
+         if const_expr(self.use_2cta_instrs):
+             assert sdV_bytes <= sV_bytes, "sdV doesn't fit in sV storage allocation (2-CTA)"
+             assert sdK_bytes <= sK_bytes, "sdK doesn't fit in sK storage allocation (2-CTA)"
+@@ -803,11 +830,11 @@
+                     self.buffer_align_bytes,
+                 ]
+                 sK: cute.struct.Align[
+-                    cute.struct.MemRange[self.k_dtype, cute.cosize(self.sK_layout)],
++                    cute.struct.MemRange[self.k_dtype, sK_alloc_elems],
+                     self.buffer_align_bytes,
+                 ]
+                 sV: cute.struct.Align[
+-                    cute.struct.MemRange[self.v_dtype, cute.cosize(self.sV_layout)],
++                    cute.struct.MemRange[self.v_dtype, sV_alloc_elems],
+                     self.buffer_align_bytes,
+                 ]
+                 sdO: cute.struct.Align[
+@@ -874,11 +901,11 @@
+                     self.buffer_align_bytes,
+                 ]
+                 sK: cute.struct.Align[
+-                    cute.struct.MemRange[self.k_dtype, cute.cosize(self.sK_layout)],
++                    cute.struct.MemRange[self.k_dtype, sK_alloc_elems],
+                     self.buffer_align_bytes,
+                 ]
+                 sV: cute.struct.Align[
+-                    cute.struct.MemRange[self.v_dtype, cute.cosize(self.sV_layout)],
++                    cute.struct.MemRange[self.v_dtype, sV_alloc_elems],
+                     self.buffer_align_bytes,
+                 ]
+                 sdO: cute.struct.Align[
+@@ -996,6 +1023,7 @@
+             tiled_copy_r2s_dKV,
+             softmax_scale,
+             softmax_scale_log2,
++            mFP8,
+             window_size_left,
+             window_size_right,
+             tile_sched_params,
+@@ -1079,6 +1107,7 @@
+         tiled_copy_r2s_dKV: cute.TiledCopy,
+         softmax_scale: cutlass.Float32,
+         softmax_scale_log2: cutlass.Float32,
++        mFP8: Optional[cute.Tensor],
+         window_size_left: Optional[Int32],
+         window_size_right: Optional[Int32],
+         tile_sched_params: ParamsBase,
+@@ -1585,6 +1614,7 @@
+                 dQaccum_empty_mbar_ptr,
+                 softmax_scale,
+                 softmax_scale_log2,
++                mFP8,
+                 block_info,
+                 SeqlenInfoCls,
+                 AttentionMaskCls,
+@@ -2906,6 +2936,7 @@
+         dQaccum_empty_mbar_ptr: cute.Pointer,
+         softmax_scale: cutlass.Float32,
+         softmax_scale_log2: cutlass.Float32,
++        mFP8: Optional[cute.Tensor],
+         block_info: BlockInfo,
+         SeqlenInfoCls: Callable,
+         AttentionMaskCls: Callable,
+@@ -2969,7 +3000,7 @@
+             tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32
+         )
+         tmem_store_atom = cute.make_copy_atom(
+-            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(16)), Float32
++            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(16 * self.v_dtype.width // 16)), Float32  # FP8: 8
+         )
+ 
+         # tmem -> rmem
+@@ -2995,9 +3026,12 @@
+         thr_copy_r2s = cute.make_tiled_copy_D(copy_atom_r2s, thr_copy_t2r).get_slice(tidx)
+ 
+         # We assume the swizzle (i.e. layout.inner) stays the same
+-        sdS_epi_layout = sm100_utils_basic.make_smem_layout_epi(
+-            self.ds_dtype, LayoutEnum.ROW_MAJOR, (self.tile_n, self.tile_m), 1
+-        )
++        if const_expr(self.ds_dtype.width == 8 and self.use_2cta_instrs):
++            sdS_epi_layout = _fp8_sw64_smem_layout_epi_rowmajor(self.ds_dtype, (self.tile_n, self.tile_m), 1)
++        else:
++            sdS_epi_layout = sm100_utils_basic.make_smem_layout_epi(
++                self.ds_dtype, LayoutEnum.ROW_MAJOR, (self.tile_n, self.tile_m), 1
++            )
+         sdS_layout = cute.slice_(sdS_epi_layout.outer, (None, None, 0))  # ((8,16), (64,2))
+         # Need to group into 1 mode to be compatible w thr_copy_r2s
+         sdS_layout = cute.make_layout((sdS_layout.shape,), stride=(sdS_layout.stride,))
+@@ -3032,6 +3066,18 @@
+             cutlass.pipeline.PipelineUserType.Consumer, self.dO_stage
+         )
+ 
++        # FP8 prototype: device-side scales (no host sync). mFP8 = [qk_descale, ds_scale, dk_scale, dv_scale,
++        # dS amax out, ...]; see interface._flash_attn_bwd.
++        ds_scale = Float32(1.0)
++        dk_scale = softmax_scale
++        dv_scale = Float32(1.0)
++        ds_amax = Float32(0.0)
++        if const_expr(mFP8 is not None):
++            softmax_scale_log2 = softmax_scale_log2 * mFP8[0]
++            ds_scale = mFP8[1]
++            dk_scale = mFP8[2]
++            dv_scale = mFP8[3]
++
+         tile_scheduler = TileSchedulerCls()
+         work_tile = tile_scheduler.initial_work_tile_info()
+         while work_tile.is_valid_tile:
+@@ -3265,10 +3311,11 @@
+                                 utils.shuffle_sync(tSrdPsum, offset=2 * v),
+                                 utils.shuffle_sync(tSrdPsum, offset=2 * v + 1),
+                             )
+-                        tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1] = (
+-                            quack.activation.sub_packed_f32x2(
+-                                (tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1]), dPsum_pair
+-                            )
++                        # FP8 prototype: dP * ds_scale - dPsum (dPsum pre-multiplied by the caller)
++                        tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1] = cute.arch.fma_packed_f32x2(
++                            (tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1]),
++                            (ds_scale, ds_scale),
++                            (-dPsum_pair[0], -dPsum_pair[1]),
+                         )
+                         tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1] = cute.arch.mul_packed_f32x2(
+                             (tSrS_cur[2 * v], tSrS_cur[2 * v + 1]),
+@@ -3303,6 +3350,9 @@
+                             kv_idx = tScS_idx_cur[i][0]
+                             tdPrdP_cur[i] = 0.0 if kv_idx >= seqlen.seqlen_k else tdPrdP_cur[i]
+ 
++                    if const_expr(mFP8 is not None):
++                        for i in cutlass.range_constexpr(cute.size(tdPrdP_cur)):
++                            ds_amax = cute.arch.fmax(ds_amax, tdPrdP_cur[i], abs=True)  # |.|-max, 1 op
+                     tdPrdS_cvt = cute.make_fragment_like(tdPrdP_cur, self.ds_dtype)
+                     utils.cvt_f16(tdPrdP_cur, tdPrdS_cvt)
+                     if const_expr(stage == 0):
+@@ -3421,7 +3471,7 @@
+                         thr_copy_r2s_dKV,
+                         pipeline_dKV,
+                         consumer_state_dKV,
+-                        None,  # Don't scale
++                        dv_scale if const_expr(mFP8 is not None) else None,  # FP8: dO descale / 2^p
+                         int(NamedBarrierBwdSm100.EpilogueWG1),  # barrier_id
+                         mdV_semaphore,
+                         "V",
+@@ -3441,7 +3491,7 @@
+                         thr_copy_r2s_dKV,
+                         pipeline_dKV,
+                         consumer_state_dKV,
+-                        softmax_scale if const_expr(not self.dKV_postprocess) else None,
++                        dk_scale if const_expr(not self.dKV_postprocess) else None,
+                         int(NamedBarrierBwdSm100.EpilogueWG1),  # barrier_id
+                         mdK_semaphore,
+                         "K",
+@@ -3506,6 +3556,12 @@
+             tile_scheduler.advance_to_next_work()
+             work_tile = tile_scheduler.get_current_work()
+ 
++        if const_expr(mFP8 is not None):
++            ds_amax = cute.arch.fmax(ds_amax, -ds_amax)  # abs=True keeps a sign; drop it
++            ds_amax = utils.warp_reduce(ds_amax, cute.arch.fmax)
++            if cute.arch.lane_idx() == 0:
++                cute.arch.atomic_max_float32(mFP8.iterator + 4, ds_amax)
++
+     @cute.jit
+     def _dq_semaphore_lock_value(
+         self,
+diff -ruN '--exclude=__pycache__' base/flash_attn/cute/interface.py fp8bwd/flash_attn/cute/interface.py
+--- base/flash_attn/cute/interface.py	2026-12-16 13:23:37.786468107 +0000
++++ fp8bwd/flash_attn/cute/interface.py	2026-12-16 13:52:04.554194553 +0000
+@@ -1259,7 +1259,7 @@
+ def _compile_bwd_postprocess(
+     dtype, hdim, block_size, num_threads, atom_layout, swap_ab,
+     has_cuseqlens_q, has_seqused_q,
+-    use_2cta_instrs, cluster_size, arch,
++    use_2cta_instrs, cluster_size, arch, has_mscale=False,
+ ):
+     """Compile bwd postprocess kernel using cute fake tensors."""
+     mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum, mScaleP = make_fake_bwd_tensors(
+@@ -1276,6 +1276,7 @@
+     )
+     return cute.compile(
+         fa_bwd_post, mdQaccum, mdQ, Float32(0.0), mCuSeqlensQ, mSeqUsedQ,
++        fake_tensor(Float32, (1,), divisibility=1) if has_mscale else None,
+         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+         options="--enable-tvm-ffi",
+     )
+@@ -1286,19 +1287,19 @@
+     cu_seqlens, seqused,
+     arch, dtype, hdim, block_size, num_threads,
+     atom_layout, swap_ab,
+-    use_2cta_instrs=False, cluster_size=1,
++    use_2cta_instrs=False, cluster_size=1, mscale=None,
+ ):
+     """Backward postprocess: convert float32 accumulator to bf16/fp16 output."""
+     compile_key = (
+         dtype, hdim, block_size, num_threads, atom_layout, swap_ab,
+         cu_seqlens is not None, seqused is not None,
+-        use_2cta_instrs, cluster_size, arch,
++        use_2cta_instrs, cluster_size, arch, mscale is not None,
+     )
+     if compile_key not in _bwd_postprocess_convert.compile_cache:
+         _bwd_postprocess_convert.compile_cache[compile_key] = _compile_bwd_postprocess(*compile_key)
+     if not is_fake_mode():
+         _bwd_postprocess_convert.compile_cache[compile_key](
+-            accum, output, scale, cu_seqlens, seqused,
++            accum, output, scale, cu_seqlens, seqused, mscale,
+         )
+ 
+ 
+@@ -1337,6 +1338,9 @@
+     max_seqlen_q: Optional[int] = None,
+     max_seqlen_k: Optional[int] = None,
+     deterministic: bool = False,
++    dout_bf16: Optional[torch.Tensor] = None,
++    fp8_scales: Optional[torch.Tensor] = None,  # FP8: float32[8] on device, see below
++    p_shift: float = 0.0,  # FP8: P8 = P * 2**p_shift (via lse_log2)
+     dq: Optional[torch.Tensor] = None,
+     dk: Optional[torch.Tensor] = None,
+     dv: Optional[torch.Tensor] = None,
+@@ -1529,10 +1533,16 @@
+             "lse must have shape (batch_size, num_head, seqlen_q)"
+         )
+ 
+-    assert q.dtype in [torch.float16, torch.bfloat16], "inputs must be float16 or bfloat16"
+-    assert q.dtype == k.dtype == v.dtype == out.dtype == dout.dtype, (
+-        "inputs must have the same dtype"
+-    )
++    _fp8_in = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
++    if _fp8_in:  # FP8 backward prototype: fp8 q/k/v/dout, bf16 out (+ dout_bf16 for the preprocess), bf16 grads
++        assert k.dtype == v.dtype == dout.dtype == q.dtype and out.dtype == torch.bfloat16
++        assert dout_bf16 is not None and dout_bf16.dtype == torch.bfloat16
++    else:
++        assert q.dtype in [torch.float16, torch.bfloat16], "inputs must be float16 or bfloat16"
++        assert q.dtype == k.dtype == v.dtype == out.dtype == dout.dtype, (
++            "inputs must have the same dtype"
++        )
++    _grad_torch_dtype = torch.bfloat16 if _fp8_in else q.dtype
+     for t in [cu_seqlens_q, cu_seqlens_k]:
+         if t is not None:
+             assert t.dtype == torch.int32, "cu_seqlens_q, cu_seqlens_k must be int32"
+@@ -1567,20 +1577,20 @@
+             raise NotImplementedError("Custom user-provided score_mod is not supported on SM8x architectures.")
+ 
+     device = q.device
+-    out_torch_dtype = q.dtype
++    out_torch_dtype = _grad_torch_dtype
+ 
+     if dq is None:
+-        dq = torch.empty_like(q)
++        dq = torch.empty_like(q, dtype=_grad_torch_dtype)
+     else:
+         _validate_tensor(dq, "dq", q.shape, out_torch_dtype, device)
+ 
+     if dk is None:
+-        dk = torch.empty_like(k)
++        dk = torch.empty_like(k, dtype=_grad_torch_dtype)
+     else:
+         _validate_tensor(dk, "dk", k.shape, out_torch_dtype, device)
+ 
+     if dv is None:
+-        dv = torch.empty_like(v)
++        dv = torch.empty_like(v, dtype=_grad_torch_dtype)
+     else:
+         _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
+ 
+@@ -1676,10 +1686,23 @@
+     # Preprocess kernel: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum.
+     # For hd=256 dedicated path, dq_accum is None so preprocess only fills dpsum/lse_log2.
+     _bwd_preprocess(
+-        out, dout, dpsum, lse, lse_log2, dq_accum,
++        out, dout_bf16 if _fp8_in else dout, dpsum, lse, lse_log2, dq_accum,
+         cu_seqlens_q, seqused_q, dlse,
+-        dtype, head_dim, head_dim_v, m_block_size,
++        torch2cute_dtype_map[_grad_torch_dtype], head_dim, head_dim_v, m_block_size,
+     )
++    # FP8 scales (device tensor, no host sync), with c = 2**p_shift * ds_scale / (v_descale * do_descale):
++    #   [0] q_descale * k_descale   multiplies the softmax scale for S = Q8 K8^T
++    #   [1] ds_scale                dS8 = P8 * (dP8 * ds_scale - dPsum * [5])  (= c * dS)
++    #   [2] dK scale  = softmax_scale * q_descale / c
++    #   [3] dV scale  = do_descale / 2**p_shift
++    #   [4] out: max |dS8| seen by this call (atomic max; caller zeroes it)
++    #   [5] dPsum multiplier = ds_scale / (v_descale * do_descale)
++    #   [6] dQ multiplier on top of softmax_scale = k_descale / c
++    if _fp8_in:
++        assert fp8_scales is not None and fp8_scales.dtype == torch.float32 and fp8_scales.numel() >= 7
++        if p_shift:
++            lse_log2.sub_(p_shift)
++        dpsum.mul_(fp8_scales[5])
+     # num_threads: SM90 derives from BwdConfig.num_wg, SM120 is set to 128 above,
+     # SM100/SM110 uses default from function signature (384).
+     if arch // 10 not in [9, 12]:
+@@ -1969,6 +1992,7 @@
+             dk_tensor if not dKV_postprocess else dk_accum_tensor,
+             dv_tensor if not dKV_postprocess else dv_accum_tensor,
+             softmax_scale,
++            to_cute_tensor(fp8_scales, assumed_align=4) if _fp8_in else None,
+             cu_seqlens_q_tensor,
+             cu_seqlens_k_tensor,
+             seqused_q_tensor,
+@@ -1985,17 +2009,19 @@
+         )
+     if not is_fake_mode():
+         dq_accum = dq if use_dedicated_hd256_kernel else dq_accum
++        _u8 = (lambda t: t.view(torch.uint8)) if _fp8_in else (lambda t: t)  # fp8 export workaround (as fwd)
+         _flash_attn_bwd.compile_cache[compile_key](
+-            q.detach(),
+-            k.detach(),
+-            v.detach(),
+-            dout,
++            _u8(q.detach()),
++            _u8(k.detach()),
++            _u8(v.detach()),
++            _u8(dout),
+             lse_log2,
+             dpsum,
+             dq_accum,
+             dk if not dKV_postprocess else dk_accum,
+             dv if not dKV_postprocess else dv_accum,
+             softmax_scale,
++            fp8_scales if _fp8_in else None,
+             cu_seqlens_q,
+             cu_seqlens_k,
+             seqused_q,
+@@ -2033,9 +2059,10 @@
+         _bwd_postprocess_convert(
+             dq_accum, dq, softmax_scale,
+             cu_seqlens_q, seqused_q,
+-            arch, dtype, head_dim, m_block_size, num_threads_post_dQ,
++            arch, torch2cute_dtype_map[_grad_torch_dtype], head_dim, m_block_size, num_threads_post_dQ,
+             AtomLayoutMdQ, dQ_swapAB,
+             use_2cta_instrs=use_2cta_instrs, cluster_size=1,
++            mscale=fp8_scales[6:7] if _fp8_in else None,
+         )
+ 
+         if dKV_postprocess:
+@@ -2043,7 +2070,7 @@
+             _bwd_postprocess_convert(
+                 dk_accum, dk, softmax_scale,
+                 cu_seqlens_k, seqused_k,
+-                arch, dtype, head_dim, n_block_size, num_threads_post_dKV,
++                arch, torch2cute_dtype_map[_grad_torch_dtype], head_dim, n_block_size, num_threads_post_dKV,
+                 AtomLayoutNdKV, dKV_swapAB,
+                 cluster_size=cluster_size,
+             )
+@@ -2051,7 +2078,7 @@
+             _bwd_postprocess_convert(
+                 dv_accum, dv, 1.0,
+                 cu_seqlens_k, seqused_k,
+-                arch, dtype, head_dim_v, n_block_size, num_threads_post_dKV,
++                arch, torch2cute_dtype_map[_grad_torch_dtype], head_dim_v, n_block_size, num_threads_post_dKV,
+                 AtomLayoutNdKV, dKV_swapAB,
+                 cluster_size=cluster_size,
+             )
+diff -ruN '--exclude=__pycache__' base/flash_attn/cute/utils.py fp8bwd/flash_attn/cute/utils.py
+--- base/flash_attn/cute/utils.py	2026-12-16 13:23:37.706794963 +0000
++++ fp8bwd/flash_attn/cute/utils.py	2026-12-16 13:27:46.071488379 +0000
+@@ -664,14 +664,17 @@
+         dst = dst_or_dtype
+         assert cute.size(dst.shape) == cute.size(src.shape), "dst and src must have the same size"
+         assert cute.size(src.shape) % 2 == 0, "src must have an even number of elements"
+-        assert dst.element_type in [cutlass.BFloat16, cutlass.Float16], (
+-            "dst must be BFloat16 or Float16"
+-        )
+         assert src.element_type is Float32, "src must be Float32"
+-        dst_i32 = cute.recast_tensor(dst, cutlass.Int32)
+-        assert cute.size(dst_i32.shape) * 2 == cute.size(src.shape)
+-        for i in cutlass.range_constexpr(cute.size(dst_i32)):
+-            dst_i32[i] = cvt_f16x2_f32(src[2 * i], src[2 * i + 1], dst.element_type)
++        if const_expr(dst.element_type.width == 8):  # FP8 backward prototype
++            dst.store(src.load().to(dst.element_type))
++        else:
++            assert dst.element_type in [cutlass.BFloat16, cutlass.Float16], (
++                "dst must be BFloat16 or Float16"
++            )
++            dst_i32 = cute.recast_tensor(dst, cutlass.Int32)
++            assert cute.size(dst_i32.shape) * 2 == cute.size(src.shape)
++            for i in cutlass.range_constexpr(cute.size(dst_i32)):
++                dst_i32[i] = cvt_f16x2_f32(src[2 * i], src[2 * i + 1], dst.element_type)
+ 
+ 
+ @dsl_user_op

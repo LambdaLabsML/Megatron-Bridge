@@ -129,6 +129,10 @@ _CS13 = {**_CS11, "masked_logits": True}
 # (fp8_output_proj is validated as MXFP8-only), so _enable_fp8_lm_head() widens that gate from Bridge code.
 _CS14 = {**_CS13, "fp8_lm_head": True}
 
+# Attention backward on the single-pass FA4 SM100 kernel patched for FP8 (llada-v1-fa4-fp8-bwd; fa4_fp8_bwd.py +
+# fa4_fp8_bwd.patch) instead of cuDNN's two-kernel FP8 bprop. Needs EXTRA_PYTHONPATH=<patched flash_attn dir>.
+_CS18 = {**_CS14, "fa4_fp8_bwd": True}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -150,6 +154,7 @@ PRESETS = {
     "cs11_fp8cs_rope_fp8_local_dpa_amax": _CS11,
     "cs13_cs11_masked_logits": _CS13,
     "cs14_cs13_fp8_lm_head": _CS14,
+    "cs18_cs14_fa4_fp8_bwd": _CS18,
     "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
@@ -250,6 +255,10 @@ def main() -> None:
         import rope_fp8  # lambda/dllm/rope_fp8.py (script dir is on sys.path)
 
         rope_fp8.install()
+    if preset.get("fa4_fp8_bwd"):
+        import fa4_fp8_bwd  # lambda/dllm/fa4_fp8_bwd.py
+
+        fa4_fp8_bwd.install()
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     # LLaDA is bidirectional: never build/ship the dataset's causal mask (MDLMStep passes attention_mask=None).
     cfg.dataset.skip_getting_attention_mask_from_dataset = True
