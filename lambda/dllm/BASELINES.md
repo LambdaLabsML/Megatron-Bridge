@@ -266,6 +266,22 @@ rows from cs13 are zero-padded to a multiple of 16 for the FP8 GEMM and the padd
 (12.2389 vs 12.2396), the size of difference FP8 logits give; grad norms within 0.4%. `dllm_flops.py` now applies
 the masked-logit count whenever the log says `masked_logits_only=True`, whatever the preset is called.
 
+### Tried on top of cs14, not adopted (local branch llada-v1-last-layer-compact, 97b04ab5c)
+8 iterations, median of iterations 5-8, same session.
+
+| run | job | GBS | step s | data tok/s/GPU | TF/GPU (performed FLOPs) | peak alloc GB |
+|---|---|---|---|---|---|---|
+| cs14 rerun | 43458 | 516 | 34.20 | 30,898 | 1740.3 | 144.6 |
+| cs15 = cs14 + final-layer compaction | 43457 | 516 | 34.76 | 30,401 (-1.6%) | 1691.0 | 144.4 |
+| cs16 = cs14 at MBS 4 | 43459 | 512 | 33.85 | 30,977 (+0.3%) | 1744.3 | 176.2 |
+
+- cs15: the last layer runs queries, attention output, O-proj, MLP and final norm only at masked tokens (K/V
+  full-length, per-sample rectangular attention, cuDNN FP8 fused backend confirmed). Sound and loss-identical
+  (<=1e-3), removes 1.24% of FLOPs, but the per-micro-batch host sync, 3 per-sample attention calls with separate
+  K/V quantization and the BF16 RoPE path in that layer cost ~1 s/step against ~0.4 s saved.
+- cs16: MBS 4 is within run-to-run spread of MBS 3 (as cs8 vs cs7 was) and leaves 2 GB of headroom. Activation
+  recompute is already off everywhere, so the free HBM at MBS 3 has no recompute to buy back.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
