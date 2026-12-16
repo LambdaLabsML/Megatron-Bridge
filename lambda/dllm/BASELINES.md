@@ -207,3 +207,25 @@ Attention only, S 8192, B 3, H 32, D 128, bidirectional (job 43391), ms per call
   forward: TE's delayed-scaling amax reduction for the attention S/dP quantizers, run per layer per micro-batch on
   the compute stream (a cross-GPU sync each time). Turning it off (NVTE_DPA_FP8DS_REDUCE_AMAX=0, cs11) gives +1.3%
   over cs10 on 4 GPUs (jobs 43394, 43408).
+
+## Dense MFU whitepaper ("Reproducible MFU optimization techniques", Lambda, Nov 2025) mapped to LLaDA (2026-12-16)
+
+| paper item | LLaDA status |
+|---|---|
+| 1.1 merged QKV GEMM | in use: MCore's fused linear_qkv; cs9 also fuses the QKV split + RoPE (+0.4%), cs10 the RoPE + FP8 cast (+2.2%) |
+| 1.2 fused optimizer kernels | in use: TE FusedAdam inside Megatron's distributed optimizer |
+| 1.3 torch.compile (model + loss) | equivalent in use: TE fused kernels (RoPE, SwiGLU via op fuser, fused CE, norm+GEMM); torch.compile not used by Megatron |
+| 2 / 2.4 / 2.5 / 2.6 no AC, no TP/CP/PP, max DP | in use: TP1 x DP4, no recompute (p1-p3: TP4 -> TP1 +~45%) |
+| 2.1 main weights in bf16 | tried (llada-v1-bf16-optimizer): bf16 params unsupported in FusedAdam path; bf16 Adam moments -0.1% |
+| 2.2 optimizer in backward | nothing to recover: no step-boundary overhead (below) |
+| 2.3 bf16 gradient reduction | in use (p6, +0.6%) |
+| 2.7 HSDP | not applicable (single node) |
+| 3.1 FSDP prefetching | Megatron DDP + distributed optimizer with overlapped param all-gather (p3); FSDP no-reshard / deeper prefetch tried: -2.3% |
+| 3.2 pinned memory / data loader | nothing to gain: data loading < 0.1 s of a 35.7 s step |
+| 3.3 first-layer prefetch, 3.4 FP8 scale precompute during backward | nothing to recover: doubling GBS (43 -> 86 micro-batches, job 43451) gives 71.77 s vs 2 x 35.68 s (43449), 1704.1 vs 1713.9 TF/GPU; the per-step fixed cost (optimizer, FP8 param cast, first all-gather, last reduce-scatter) is within noise of zero |
+| 4.1 CPU affinity | tried (cs12, branch llada-v1-cpu-affinity, local): ranks pinned to their GPU's NUMA node within the 48-CPU allocation (2 ranks per 24 CPUs) -> 1702.3 vs 1713.9 (-0.7%, job 43450), losses identical. Dropped |
+| 4.2 vboost | not possible: `nvidia-smi boost-slider --vboost` needs admin (Insufficient Permissions); current value 0. ~1% per the paper; needs a cluster admin and would apply to every job on the node |
+| 4.3 CPU turbo | BIOS setting, out of scope |
+| checklist 3: raise batch size while memory allows | done: MBS 3 (141 GB); MBS 4 (172 GB) ties (cs8 1648.5 vs cs7 1649.7) |
+
+cs11 rerun (job 43449): 1713.9 corrected TF/GPU (1712.1 in 43408), loss bit-identical.
