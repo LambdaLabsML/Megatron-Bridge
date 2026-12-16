@@ -282,6 +282,46 @@ the masked-logit count whenever the log says `masked_logits_only=True`, whatever
 - cs16: MBS 4 is within run-to-run spread of MBS 3 (as cs8 vs cs7 was) and leaves 2 GB of headroom. Activation
   recompute is already off everywhere, so the free HBM at MBS 3 has no recompute to buy back.
 
+## llada-v1-fa4-fp8-bwd (2026-12-16) - single-pass FP8 attention backward (cs18)
+TE's FP8 attention backward is cuDNN's two-kernel bprop: a dK/dV kernel and a dQ kernel, each recomputing S = QK^T,
+P and dP (5.34 ms at S 8192, B 3, H 32, D 128). FlashAttention 4's SM100 backward is single-pass (P once, dQ
+accumulated in fp32) but BF16 only (6.3-6.4 ms). `fa4_fp8_bwd.patch` makes it FP8, `fa4_fp8_bwd.py` puts it under
+TE for our case, `setup_fa4_fp8_bwd.sh <dir>` builds the patched flash_attn from the container (run with
+`EXTRA_PYTHONPATH=<dir>`).
+
+- Q/K/V (E4M3 Float8Tensors from rope_fp8) and dO (quantized here to E4M3, current scaling) feed all five GEMMs in
+  FP8; P and dS are converted to E4M3 in-kernel; dQ/dK/dV come out in BF16 (TE's bf16_backward contract).
+- Scales: P x 2^8 through lse_log2 (P <= 1); dS x c folded into the existing dP - dPsum op (dP*ds_scale - dPsum*c/2^8)
+  with c = 224 / amax(dS) from the previous call on the same layer (in-kernel amax, one atomic max per warp); dK/dV
+  descales in the TMA epilogue, dQ descale in the dQ postprocess. All scales are a device float32[8] (no host sync).
+  E4M3 conversion saturates, so a stale scale costs precision, not NaNs (4x over-scaled dS: 6.9% vs 6.8% error).
+- Fixes needed for 8-bit operands: P/dS TMEM store repetition, sK/sV smem sized for the BF16 dK/dV epilogue staging,
+  and a 64-byte swizzle for FP8 dS in 2-CTA mode (the dS half-exchange between the CTA pair assumes contiguous
+  64-column halves; 8-bit SW128 interleaves them -> NaN dQ).
+- The forward stays cuDNN's FP8 kernel; its softmax Stats are the LSE FA4's backward takes.
+
+Where FA4's BF16 backward spends time (probe jobs 43463-43466): 6.46 ms as shipped, 6.33 without exp2, 6.04 without
+the dQ fp32 reduce-add, 5.78 without both, so it is GEMM/pipeline bound and FP8 GEMMs pay off.
+
+Attention only, TE DotProductAttention, 1 B200 (`test_fa4_fp8_bwd.py`, jobs 43477/43478; QK gain scales q, k up for
+peaked attention):
+
+| QK gain | fwd+bwd TE cuDNN FP8 | fwd+bwd cuDNN fwd + FA4 FP8 bwd | dQ/dK/dV error vs BF16: cuDNN FP8 | FA4 FP8 |
+|---|---|---|---|---|
+| 1 | 8.02 ms | 7.70 ms (-4.1%) | 9.8 / 9.4 / 7.1% | 7.2 / 6.6 / 5.4% |
+| 3 | 7.80 ms | 7.57 ms (-3.0%) | 24.1 / 24.0 / 14.8% | 24.2 / 24.1 / 14.1% |
+
+4x B200, GBS 516, 8 iterations, median of iterations 5-8, same session:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) | peak alloc GB |
+|---|---|---|---|---|---|
+| cs14 rerun | 43481 | 34.18 | 30,915 | 1741.2 | 144.6 |
+| **cs18 = cs14 + FA4 FP8 backward** | 43480 | **33.62** | **31,432 (+1.7%)** | **1770.4** | 144.6 |
+
+Losses match cs14 within 6.6e-4 over 8 iterations, grad norms within 0.3%. Open items: each layer's first backward
+uses an initial amax(dS) of 1.0; dO amax + cast are two passes (~0.15 ms/call) that could fold into the dPsum
+preprocess; the FP8 kernel still uses the BF16 tile/stage configuration (FP8 halves smem per stage).
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -300,7 +340,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs10 + Triton RoPE+FP8 | 43392 | 516 | 36.18 | 29,209 | 2.03x | 1690.2 |
 | cs11 + local attention amax | 43408 | 516 | 35.72 | 29,585 | 2.06x | 1712.1 |
 | cs13 + masked logits | 43452 | 516 | 34.65 | 30,498 | 2.12x | 1717.8 (masked-logit count) |
-| **cs14 + FP8 LM head** | 43453 | 516 | 34.14 | **30,955** | **2.16x** | 1743.7 (masked-logit count) |
+| cs14 + FP8 LM head | 43453 | 516 | 34.14 | 30,955 | 2.16x | 1743.7 (masked-logit count) |
+| **cs18 + single-pass FA4 FP8 attention backward** | 43480 | 516 | 33.62 | **31,432** | **2.19x** | 1770.4 (masked-logit count) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
