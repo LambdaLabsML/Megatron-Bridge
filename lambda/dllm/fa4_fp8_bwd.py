@@ -10,6 +10,9 @@ in fp32). `fa4_fp8_bwd.patch` (applied to the container's flash_attn/cute) makes
 
 All scales live in a device float32[8] vector (no host sync). ds_scale is delayed: the kernel reports max |dS8| and
 the next call on the same layer derives c from it (target |dS8| ~ 224 of E4M3's 448; FP8 conversion saturates).
+FA4_DS_AMAX_EVERY=K (preset cs23: 8) scans amax(dS) only on every K-th call per layer and reuses the last value in
+between: the scan is ~2% of the kernel's energy (5.47 vs 5.59 ms power-capped), and the delayed scale already has 2x
+headroom. K > 1 needs the fa4_fp8_bwd.patch with the fp8_ds_amax argument (llada-v1-attn-bwd-energy).
 
 This module replaces `_fused_attn_backward_impl` in TE's attention backends module, which FusedAttnFunc.backward
 looks up by name, and takes over only our case (FP8 current scaling, E4M3 Float8Tensor Q/K/V, separate sbhd/bshd,
@@ -27,6 +30,7 @@ import torch
 
 _orig_impl = None
 _state = {}  # layer key -> amax(dS) of the previous call (device scalar)
+_calls = {}  # layer key -> number of backward calls so far
 _notes = set()
 P_SHIFT = 8.0
 DS_TARGET = 224.0  # |dS8| target, half of E4M3 max
@@ -127,11 +131,17 @@ def _impl(args):
     lse = lse.reshape(lse.shape[0], lse.shape[1], lse.shape[2])  # [b, h, s, 1] -> [b, h, s]
     if not lse.is_contiguous():
         lse = lse.contiguous()
+    every = int(os.environ.get("FA4_DS_AMAX_EVERY", "1"))
+    n = _calls.get(key, 0)
+    _calls[key] = n + 1
+    do_amax = n % every == 0
+    extra = {} if every == 1 else {"fp8_ds_amax": do_amax}
     dq, dk, dv = fai._flash_attn_bwd(
         _bshd(q8, layout), _bshd(k8, layout), _bshd(v8, layout), _bshd(out, layout), _bshd(do8, layout), lse,
-        softmax_scale=sm, dout_bf16=_bshd(dout, layout), fp8_scales=scales, p_shift=P_SHIFT,
+        softmax_scale=sm, dout_bf16=_bshd(dout, layout), fp8_scales=scales, p_shift=P_SHIFT, **extra,
     )[:3]
-    _state[key] = scales[4:5] / c  # this call's amax(dS), for the next call on this layer
+    if do_amax:
+        _state[key] = scales[4:5] / c  # this call's amax(dS), for the following calls on this layer
     if stats["fa4"] == 1:
         _note(f"FA4 single-pass FP8 backward active (layout {layout}, shape {tuple(shape4)}, "
               f"flash_attn from {os.path.dirname(fai.__file__)})")

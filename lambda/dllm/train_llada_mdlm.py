@@ -153,6 +153,10 @@ _CS21 = {**_CS20, "set": {**_CS20["set"], "mixed_precision.fp8_amax_history_len"
 # bit-identical output to TE's cast_fp8_gated_kernel, 228 vs 324 us forward and 380 vs 420 us backward (1 B200).
 _CS22 = {**_CS21, "swiglu_fp8": True}
 
+# cs22 + FA4 FP8 backward scanning amax(dS) on 1 of every 8 calls per layer (llada-v1-attn-bwd-energy). Power-capped
+# single-GPU bench: 5.475 vs 5.59 ms per call. Needs this branch's fa4_fp8_bwd.patch (fp8_ds_amax argument).
+_CS23 = {**_CS22, "env": {**_CS22["env"], "FA4_DS_AMAX_EVERY": "8"}}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -178,6 +182,7 @@ PRESETS = {
     "cs20_cs18_delayed_scaling": _CS20,
     "cs21_cs20_amax_hist16": _CS21,
     "cs22_cs21_triton_swiglu": _CS22,
+    "cs23_cs22_ds_amax_every8": _CS23,
     "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,

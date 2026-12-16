@@ -411,6 +411,41 @@ forward 228 vs 324 us (6.6 TB/s), backward 380 vs 420 us (6.4 TB/s) at BLOCK_M 8
 
 Losses match cs21 to within run-to-run noise (<= 8e-4 over 10 iterations).
 
+## llada-v1-attn-bwd-energy (2026-12-17) - attention kernels measured by energy; amax(dS) every 8th call (cs23)
+Training is power-capped (~1 kW per B200), so a kernel change only helps if it lowers energy. `attn_bwd_energy.py`
+runs 1,000 back-to-back calls on one GPU (which also sits at the cap) and reads NVML's energy counter;
+`probe_runner.py` repeats it per patched-FA4 copy (job 43515, 43517; FP8 bwd, B 3, S 8192, H 32, D 128):
+
+| FA4 FP8 backward variant | ms/call | J/call | TFLOP/J |
+|---|---|---|---|
+| as in cs22 | 5.59 | 5.55 | 1.48 |
+| probe: no exp2 | 4.99 | 4.98 (-10.6%) | 1.66 |
+| probe: no dQ fp32 reduce-add | 5.17 | 5.11 (-8.2%) | 1.61 |
+| probe: neither | 4.51 | 4.46 (-19.8%) | 1.85 |
+| no amax(dS) scan (real option, same numerics) | 5.475 | 5.44 (-2.1%) | 1.52 |
+| FP8 GEMM 24576x4096x12288, for reference | | | 2.79 |
+
+- cs23: the kernel gets a compile-time `fp8_ds_amax` switch (fa4_fp8_bwd.patch, `_flash_attn_bwd(fp8_ds_amax=...)`);
+  `FA4_DS_AMAX_EVERY=8` scans amax(dS) on 1 of 8 calls per layer and reuses it in between (the delayed dS scale
+  keeps 2x headroom; dQ/dK/dV errors unchanged).
+- Tried, dropped: exp2 in f16x2 with a direct f16x2 -> e4m3x2 convert for P. The kernel needs P in fp32 again for
+  dS = P (dP - dPsum), so it would have to unpack anyway; as written it was slower (5.69 ms) and wrong for dS.
+- Forward under the cap (`attn_fwd_energy.py`, job 43522): TE/cuDNN FP8 1.92 ms, 1.87-1.89 J; FA4 FP8 (1-CTA)
+  1.91 ms, 1.86-1.89 J (2-CTA 2.09 ms). Same energy, no reason to swap.
+- What is left in the backward is the single-pass algorithm itself (exp, dQ reduce-add, TMEM/smem traffic around
+  five GEMMs); the dQ reduce-add is already halved by the 2-CTA pairing.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating order, kernel build fp8bwd_v3 for both:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) |
+|---|---|---|---|---|
+| cs22 | 43518 | 32.19 | 32,831 | 1849.3 |
+| cs23 = cs22 + amax(dS) every 8th call | 43519 | 32.05 | 32,969 | 1857.1 |
+| cs22 | 43520 | 32.23 | 32,791 | 1847.0 |
+| **cs23** | 43521 | **32.02** | **33,002 (+0.5%)** | **1858.9** |
+
+Losses match cs22 to within run-to-run noise (<= 1.5e-3 over 10 iterations).
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -432,7 +467,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs14 + FP8 LM head | 43453 | 516 | 34.14 | 30,955 | 2.16x | 1743.7 (masked-logit count) |
 | cs18 + single-pass FA4 FP8 attention backward | 43480 | 516 | 33.62 | 31,432 | 2.19x | 1770.4 (masked-logit count) |
 | cs21 + delayed scaling for linears (amax history 16) | 43500 | 516 | 32.35 | 32,662 | 2.27x | 1839.6 (masked-logit count) |
-| **cs22 + Triton SwiGLU/dSwiGLU + FP8 cast** | 43511 | 516 | 32.23 | **32,785** | **2.28x** | 1846.8 (masked-logit count) |
+| cs22 + Triton SwiGLU/dSwiGLU + FP8 cast | 43511 | 516 | 32.23 | 32,785 | 2.28x | 1846.8 (masked-logit count) |
+| **cs23 + amax(dS) on every 8th attention backward** | 43521 | 516 | 32.02 | **33,002** | **2.30x** | 1858.9 (masked-logit count) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),

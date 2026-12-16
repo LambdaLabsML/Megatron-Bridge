@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the FP8-backward FlashAttention 4 used by preset cs18 (lambda/dllm/fa4_fp8_bwd.py):
+# Build the FP8-backward FlashAttention 4 used by presets cs18-cs23 (lambda/dllm/fa4_fp8_bwd.py):
 # copy flash_attn from the NeMo 26.10.01 container and apply fa4_fp8_bwd.patch to flash_attn/cute.
 # usage (inside the container, or with SRC pointing at an extracted copy of the container's flash_attn):
 #   lambda/dllm/setup_fa4_fp8_bwd.sh <dest dir>      -> <dest dir>/flash_attn ; run with EXTRA_PYTHONPATH=<dest dir>
