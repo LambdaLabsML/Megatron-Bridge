@@ -249,6 +249,23 @@ launcher to presets named *masked_logits*) counts the LM head for the logged mas
 Losses are bit-identical through iteration 3 and within 1.4e-4 after (gradient-sum rounding); grad norms match to
 <0.1%. Step time -2.9%: the BF16 LM head (2 x 4096 x 126464 per token per GEMM) and its CE now run on ~50% of tokens.
 
+## llada-v1-fp8-lm-head (2026-12-16) - vocabulary projection in FP8 under per-tensor current scaling (cs14)
+MCore builds its TE LM head (`TELMHeadColumnParallelLinear`) only when `is_mxfp8_output_proj_active(config)`, and
+`TransformerConfig` rejects `fp8_output_proj` for anything but MXFP8. `_enable_fp8_lm_head()` in
+`train_llada_mdlm.py` replaces that check (in `fp8_utils` and `gpt_model`) with "FP8 is on", so the head is a TE
+linear running under the configured recipe (here per-tensor current scaling). MCore is not modified. The masked
+rows from cs13 are zero-padded to a multiple of 16 for the FP8 GEMM and the padding is sliced off before the CE.
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) | peak alloc GB |
+|---|---|---|---|---|---|
+| cs13 | 43452 | 34.65 | 30,496 | 1717.8 | 140.3 |
+| cs13 rerun (same session as cs14) | 43454 | 34.72 | 30,439 | 1714.7 | |
+| **cs14 = cs13 + FP8 LM head** | 43453 | **34.14** | **30,955** | **1743.7** | 144.6 |
+
++1.5-1.7% tok/s. Losses match cs13 to within 2.4e-3 at iteration 1 (12.5654 vs 12.5678) and 7e-4 by iteration 5
+(12.2389 vs 12.2396), the size of difference FP8 logits give; grad norms within 0.4%. `dllm_flops.py` now applies
+the masked-logit count whenever the log says `masked_logits_only=True`, whatever the preset is called.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -266,7 +283,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs9 + fused QKV RoPE | 43378 | 516 | 36.93 | 28,615 | 1.99x | 1655.7 |
 | cs10 + Triton RoPE+FP8 | 43392 | 516 | 36.18 | 29,209 | 2.03x | 1690.2 |
 | cs11 + local attention amax | 43408 | 516 | 35.72 | 29,585 | 2.06x | 1712.1 |
-| **cs13 + masked logits** | 43452 | 516 | 34.65 | **30,498** | **2.12x** | 1717.8 (masked-logit count) |
+| cs13 + masked logits | 43452 | 516 | 34.65 | 30,498 | 2.12x | 1717.8 (masked-logit count) |
+| **cs14 + FP8 LM head** | 43453 | 516 | 34.14 | **30,955** | **2.16x** | 1743.7 (masked-logit count) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
