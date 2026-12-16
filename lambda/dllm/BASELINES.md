@@ -248,3 +248,27 @@ launcher to presets named *masked_logits*) counts the LM head for the logged mas
 
 Losses are bit-identical through iteration 3 and within 1.4e-4 after (gradient-sum rounding); grad norms match to
 <0.1%. Step time -2.9%: the BF16 LM head (2 x 4096 x 126464 per token per GEMM) and its CE now run on ~50% of tokens.
+
+## Training speed in tokens/s across the study (2026-12-16)
+Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
+It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
+the same number of optimizer updates to reach a given loss. TF/GPU only tracks it while FLOPs/step stay fixed
+(true for p0-cs11; cs13 removes FLOPs, so its TF/GPU barely moves while tokens/s rises 3%).
+
+| run | job | GBS | step s | data tok/s/GPU | vs p0 | corrected TF/GPU |
+|---|---|---|---|---|---|---|
+| p0 baseline (TP4, MXFP8) | 43279 | 512 | 73.02 | 14,360 | 1.00x | 831.0 |
+| p9 best config-only (MXFP8) | 43303 | 512 | 38.00 | 27,594 | 1.92x | 1596.9 |
+| cs3 FP8 current scaling | 43341 | 512 | 37.78 | 27,755 | 1.93x | 1606.2 |
+| cs4 MBS 4 | 43359 | 512 | 37.57 | 27,910 | 1.94x | 1615.2 |
+| cs6 MBS 3 | 43370 | 516 | 37.96 | 27,839 | 1.94x | 1611.2 |
+| cs7 + TE op-fuser MLP | 43371 | 516 | 37.07 | 28,507 | 1.99x | 1649.7 |
+| cs9 + fused QKV RoPE | 43378 | 516 | 36.93 | 28,615 | 1.99x | 1655.7 |
+| cs10 + Triton RoPE+FP8 | 43392 | 516 | 36.18 | 29,209 | 2.03x | 1690.2 |
+| cs11 + local attention amax | 43408 | 516 | 35.72 | 29,585 | 2.06x | 1712.1 |
+| **cs13 + masked logits** | 43452 | 516 | 34.65 | **30,498** | **2.12x** | 1717.8 (masked-logit count) |
+
+Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
+FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
+so equal tokens/s means LLaDA sustains more FLOPs; tokens/s across different models is a time-to-train-per-token
+comparison, not a hardware-efficiency one.
