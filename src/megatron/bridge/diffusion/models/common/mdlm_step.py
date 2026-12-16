@@ -24,6 +24,12 @@ The model is run ONCE on the noised sequence with fully bidirectional attention 
 no clean copy, no autoregressive term). Labels are the original tokens at the SAME position
 (no next-token shift). LLaDA's 1%-random-length sampling is a data-pipeline detail and is not
 applied here.
+
+masked_logits_only=True computes the vocabulary projection and cross entropy only at the masked positions
+(the only ones with non-zero loss weight), via GPTModel's `output_processor` hook: the final hidden states
+are gathered at the masked positions before the output layer, and the per-token CE is scattered back into a
+zero [batch, seq] grid so the loss function is unchanged. Loss and gradients are the same as computing every
+logit (unmasked positions have weight 0); only rounding of the reductions differs.
 """
 
 import logging
@@ -49,8 +55,9 @@ class MDLMStep:
     """Forward step for masked-diffusion (MDLM / LLaDA) training."""
 
     def __init__(self, mask_token_id: int = 126336, eps: float = 1e-3, seed: int = 1234,
-                 check_bidirectional: bool = True):
+                 check_bidirectional: bool = True, masked_logits_only: bool = False):
         self.mask_token_id = mask_token_id
+        self.masked_logits_only = masked_logits_only
         self.eps = eps
         self.seed = seed
         self.check_bidirectional = check_bidirectional
@@ -91,7 +98,14 @@ class MDLMStep:
 
         # attention_mask=None: LLaDA15TEDotProductAttention then runs TE attention with no_mask
         # (fully bidirectional). labels=tokens: predict the original token at each position.
-        per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None, labels=tokens)
+        if self.masked_logits_only:
+            # [b, s] -> [s, b]: the decoder's hidden states are sequence-major
+            sel = masked_indices.transpose(0, 1).contiguous()
+            per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None,
+                                 labels=tokens, output_processor=_masked_logits_ce, output_processor_context=sel)
+        else:
+            per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None,
+                                 labels=tokens)
 
         weights = masked_indices.float() / p_mask
         loss_function = partial(
@@ -118,6 +132,20 @@ class MDLMStep:
         diff = (la[:, 0].float() - lb[:, 0].float()).abs().max().item()
         print_rank_0(f"[MDLMStep] bidirectional check: max |dlogit(pos 0)| after editing last token = {diff:.3e}")
         assert diff > 0, "Attention is NOT bidirectional: position 0 ignores the last token"
+
+
+def _masked_logits_ce(*, hidden_states, output_layer, output_weight, labels, context, compute_language_model_loss,
+                      scale_logits, runtime_gather_output, **_unused):
+    """GPTModel output_processor: logits + CE at masked positions only; returns per-token CE [b, s]."""
+    sel = context  # bool [s, b]
+    assert not getattr(output_layer, "sequence_parallel", False), "masked_logits_only needs the full sequence (no SP)"
+    h = hidden_states[sel].unsqueeze(1)  # [s, b, h] -> [n, 1, h]
+    logits, _ = output_layer(h, weight=output_weight, runtime_gather_output=runtime_gather_output)
+    logits = scale_logits(logits)
+    lab = labels.transpose(0, 1)[sel].unsqueeze(0)  # [1, n]; the loss transposes it to [n, 1] like the logits
+    ce = compute_language_model_loss(lab, logits)  # [1, n]
+    full = torch.zeros(sel.shape, dtype=ce.dtype, device=ce.device).masked_scatter(sel, ce.reshape(-1))
+    return full.transpose(0, 1).contiguous()  # [b, s]
 
 
 def _mdlm_loss(

@@ -229,3 +229,22 @@ Attention only, S 8192, B 3, H 32, D 128, bidirectional (job 43391), ms per call
 | checklist 3: raise batch size while memory allows | done: MBS 3 (141 GB); MBS 4 (172 GB) ties (cs8 1648.5 vs cs7 1649.7) |
 
 cs11 rerun (job 43449): 1713.9 corrected TF/GPU (1712.1 in 43408), loss bit-identical.
+
+## llada-v1-masked-logits (2026-12-16) - vocabulary projection + CE only at masked positions (cs13)
+MDLMStep(masked_logits_only=True) passes GPTModel an `output_processor`: the final hidden states are gathered at
+the masked positions before the (BF16) output layer, CE runs on those rows, and the per-token CE is scattered back
+into a zero [b, s] grid, so `_mdlm_loss` is unchanged. Unmasked positions have loss weight 0, so loss and gradients
+are the same as computing all logits. MCore untouched (the hook is part of GPTModel.forward).
+
+FLOP accounting: the skipped logits are no longer performed, so `dllm_flops.py --masked-logits` (applied by the
+launcher to presets named *masked_logits*) counts the LM head for the logged masked fraction of tokens only
+(mean 0.505 -> 0.9734 x the full-logit count). Reporting the full-logit count for cs13 would inflate TF/GPU
+(1764.7); tokens/s is the like-for-like speed metric.
+
+| run | job | step s (min-max) | data tok/s/GPU | corrected TF/GPU | peak mem GB | lm loss iter 1 / 3 / 5 |
+|---|---|---|---|---|---|---|
+| cs11 (all logits) | 43449 | 35.68 (35.65-35.73) | 29,616 | 1713.9 | 141.4 | 12.56778 / 12.50484 / 12.24100 |
+| **cs13** (masked logits) | 43452 | 34.65 (34.57-34.74) | **30,496 (+3.0%)** | **1717.8** (masked-logit count) | 140.3 | 12.56778 / 12.50484 / 12.23963 |
+
+Losses are bit-identical through iteration 3 and within 1.4e-4 after (gradient-sum rounding); grad norms match to
+<0.1%. Step time -2.9%: the BF16 LM head (2 x 4096 x 126464 per token per GEMM) and its CE now run on ~50% of tokens.

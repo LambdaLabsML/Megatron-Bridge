@@ -120,6 +120,10 @@ _CS10 = {**_CS9, "rope_fp8": True}
 # Q/K/V/O/dO/dQKV stay current-scaled. 4-GPU: 1690.2 -> 1708.8 corrected TF/GPU (jobs 43392/43394), loss matches.
 _CS11 = {**_CS10, "env": {"NVTE_DPA_FP8DS_REDUCE_AMAX": "0"}}
 
+# Vocabulary projection + CE only at masked positions (llada-v1-masked-logits; MDLMStep masked_logits_only).
+# Same loss/gradients; skips ~half of the BF16 LM-head GEMMs and CE. FLOPs: dllm_flops.py --masked-logits.
+_CS13 = {**_CS11, "masked_logits": True}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -139,6 +143,7 @@ PRESETS = {
     "cs9_fp8cs_mbs3_fused_mlp_qkv_rope": _CS9,
     "cs10_fp8cs_mbs3_rope_fp8_triton": _CS10,
     "cs11_fp8cs_rope_fp8_local_dpa_amax": _CS11,
+    "cs13_cs11_masked_logits": _CS13,
     "cs8_fp8cs_mbs4_fused_mlp": _CS8,
     "cs5_fp8cs_bf16_moments_mbs4": _CS5,
     "cs1_fp8cs_recipe": _CS1,
@@ -231,7 +236,8 @@ def main() -> None:
         print(f"preset={args.preset} tp={args.tp} mbs={args.mbs} set={preset['set']}", flush=True)
         cfg.print_yaml()
 
-    pretrain(config=cfg, forward_step_func=MDLMStep(mask_token_id=args.mask_token_id))
+    pretrain(config=cfg, forward_step_func=MDLMStep(mask_token_id=args.mask_token_id,
+                                                       masked_logits_only=bool(preset.get("masked_logits"))))
 
     if torch.distributed.is_initialized():
         torch.distributed.barrier()

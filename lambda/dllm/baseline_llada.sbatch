@@ -54,5 +54,5 @@ python -m torch.distributed.run --nproc_per_node=$NGPU $MB/lambda/dllm/train_lla
 rc=$?
 python3 $MB/lambda/dllm/dllm_flops.py --mode mdlm --config $HFDIR/config.json \
   --seq $SEQ ${LAYERS:+--layers $LAYERS} --log /data/dj-dllms-optimization/logs/${SLURM_JOB_NAME}-${SLURM_JOB_ID}.out \
-  --ngpu $NGPU --gbs $GBS --skip $SKIP | tee $RUN/summary.txt
+  --ngpu $NGPU --gbs $GBS --skip $SKIP $([[ $PRESET == *masked_logits* ]] && echo --masked-logits) | tee $RUN/summary.txt
 exit $rc

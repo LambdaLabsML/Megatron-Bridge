@@ -37,12 +37,12 @@ def shapes(cfg_path, layers=None):
     return s
 
 
-def flops_per_sample(s, tokens, attn_pairs):
+def flops_per_sample(s, tokens, attn_pairs, logit_frac=1.0):
     q = s["hd"] * s["heads"]
     kvp = s["hd"] * s["kv"]
     proj = s["h"] * (q + 2 * kvp) + q * s["h"]          # QKV + O
     mlp = 3 * s["h"] * s["ffn"]                          # SwiGLU: gate, up, down
-    linear_fwd = 2 * tokens * (s["L"] * (proj + mlp) + s["h"] * s["V"])   # + logits
+    linear_fwd = 2 * tokens * (s["L"] * (proj + mlp) + logit_frac * s["h"] * s["V"])   # + logits
     attn_fwd = 2 * 2 * attn_pairs * q * s["L"]           # QK^T and AV
     return 3 * (linear_fwd + attn_fwd), 3 * linear_fwd, 3 * attn_fwd
 
@@ -64,6 +64,9 @@ def main():
     ap.add_argument("--ngpu", type=int)
     ap.add_argument("--gbs", type=int)
     ap.add_argument("--skip", type=int, default=3, help="iterations to drop (compile/warmup)")
+    ap.add_argument("--masked-logits", action="store_true",
+                    help="logits/CE computed only at masked positions: count the LM head for the logged masked "
+                         "fraction of tokens instead of all of them (needs --log)")
     a = ap.parse_args()
     s = shapes(a.config, a.layers)
     n = a.seq
@@ -87,12 +90,15 @@ def main():
     it_re = re.compile(r"iteration\s+(\d+)/\s*\d+ .*?elapsed time per iteration \(ms\): ([\d.]+)")
     inline_re = re.compile(r"throughput per GPU \(TFLOP/s/GPU\): ([\d.]+)")
     util_re = re.compile(r"GPU utilization: ([\d.]+)\s*MODEL_TFLOP/s/GPU")
-    rows, pending_tf = [], None
+    frac_re = re.compile(r"masked frac: ([\d.E+-]+)")
+    rows, pending_tf, fracs = [], None, {}
     for line in open(a.log, errors="ignore"):
         u = util_re.search(line)
         if u:
             pending_tf = float(u.group(1)); continue
         m = it_re.search(line)
+        if m and frac_re.search(line):
+            fracs[int(m.group(1))] = float(frac_re.search(line).group(1))
         if m:
             i = inline_re.search(line)
             tf = float(i.group(1)) if i else pending_tf
@@ -103,6 +109,12 @@ def main():
     if not steady:
         print("no steady-state iterations parsed"); return
     ms = statistics.median(r[1] for r in steady)
+    if a.masked_logits:
+        frac = statistics.mean(fracs[r[0]] for r in steady if r[0] in fracs)
+        cor_m = flops_per_sample(s, proc, pairs, logit_frac=frac)[0]
+        print(f"masked-logits accounting: mean masked frac {frac:.4f} -> per sample {cor_m:.4e} "
+              f"({cor_m / cor:.4f} x full-logit count)")
+        ratio, cor = ratio * cor_m / cor, cor_m
     tf = statistics.median(r[2] for r in steady)
     print(f"\niterations parsed {len(rows)}, steady (iter > {a.skip}) n={len(steady)}")
     print(f"step time median        {ms/1000:.2f} s  (min {min(r[1] for r in steady)/1000:.2f}, max {max(r[1] for r in steady)/1000:.2f})")
