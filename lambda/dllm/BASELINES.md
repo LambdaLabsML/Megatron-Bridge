@@ -446,6 +446,36 @@ runs 1,000 back-to-back calls on one GPU (which also sits at the cap) and reads 
 
 Losses match cs22 to within run-to-run noise (<= 1.5e-3 over 10 iterations).
 
+## llada-v1-rope-bwd-fp8 (2026-12-18) - RoPE backward fused with linear_qkv's FP8 grad cast (cs33)
+
+TE's `fused_qkv_rope_backward` writes a bf16 dQKV that linear_qkv's backward then reads again to cast to FP8.
+`rope_bwd_fp8.py` does both in one persistent Triton kernel: reads dQ/dK/dV once, applies the inverse rotation in
+fp32 and rounds to bf16 where TE writes its bf16 dQKV, then writes FP8 E5M2 with linear_qkv's own delayed-scaling
+grad quantizer (amax recorded in the same kernel). TE's `grad_output_preprocess` skips quantization for an
+already-quantized gradient. `rope_fp8.py` gains two hooks (forward ctx object, backward override); without the
+preset it is unchanged.
+
+`test_rope_bwd_fp8.py` (1 B200, job 43855): FP8 bytes, amax and scale_inv identical to TE's RoPE backward + cast
+(0 bytes differ); TE LayerNormLinear -> RoPE -> FP8 attention end to end: input, weight and norm-weight gradients
+bitwise identical with and without the fused path. ~625 us -> 170 us per layer. 4-layer training profile: TE's
+RoPE backward kernel gone, FP8 cast kernels per micro-batch window 21 -> 17.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating order:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) |
+|---|---|---|---|---|
+| cs23 | 43859 | 32.00 | 33,025 | 1860.3 |
+| cs33 = cs23 + fused RoPE backward / dQKV cast | 43860 | 31.49 | 33,555 | 1890.1 |
+| cs23 | 43861 | 31.99 | 33,033 | 1860.7 |
+| **cs33** | 43862 | **31.45** | **33,599 (+1.6%)** | **1892.6** |
+
+Losses match cs23 (iteration 10, cs23 vs cs33: 11.8063 vs 11.8064 and 11.8069 vs 11.8069).
+
+Not adopted (local branch llada-v1-residual-bwd-add, cs34): fusing the residual-stream gradient add into the
+RMSNorm backward with TE's op fuser (MakeExtraOutput -> BackwardAddRMSNorm, linear_qkv rebuilt as TE ops). The
+4-layer profile removes 0.68 ms of adds per micro-batch, but `rmsnorm_bwd_add` costs 0.62 ms more than
+`rmsnorm_bwd`, so the net is ~0.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -468,7 +498,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs18 + single-pass FA4 FP8 attention backward | 43480 | 516 | 33.62 | 31,432 | 2.19x | 1770.4 (masked-logit count) |
 | cs21 + delayed scaling for linears (amax history 16) | 43500 | 516 | 32.35 | 32,662 | 2.27x | 1839.6 (masked-logit count) |
 | cs22 + Triton SwiGLU/dSwiGLU + FP8 cast | 43511 | 516 | 32.23 | 32,785 | 2.28x | 1846.8 (masked-logit count) |
-| **cs23 + amax(dS) on every 8th attention backward** | 43521 | 516 | 32.02 | **33,002** | **2.30x** | 1858.9 (masked-logit count) |
+| cs23 + amax(dS) on every 8th attention backward | 43521 | 516 | 32.02 | 33,002 | 2.30x | 1858.9 (masked-logit count) |
+| **cs33 + fused RoPE backward + dQKV FP8 cast** | 43862 | 516 | 31.45 | **33,599** | **2.34x** | 1892.6 (masked-logit count) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
