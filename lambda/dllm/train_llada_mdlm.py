@@ -161,6 +161,13 @@ _CS23 = {**_CS22, "env": {**_CS22["env"], "FA4_DS_AMAX_EVERY": "8"}}
 # one Triton kernel replaces TE fused_qkv_rope_backward (~512 us, recomputes sin/cos per element) + the dQKV cast (~138 us).
 _CS33 = {**_CS23, "rope_bwd_fp8": True}
 
+# cs33 with only the LM head back on per-tensor current scaling (llada-v1-lm-head-cs). Under delayed scaling the head's
+# dlogits scale comes from the amax history, but MDLM weights each sequence's loss by 1/t, so dlogits can jump ~100x
+# between micro-batches. Fidelity harness (48 C4 seqs, pretrained LLaDA-8B, vs BF16): head-gradient rel error 1.23 ->
+# 0.87, whole-model 0.867 -> 0.764, masked CE +0.0203 -> +0.0184 (as cs32 on cs23, jobs 43850; speed 43846-43849 = cs23).
+# The head's GEMMs run under a nested Float8CurrentScaling autocast (_lm_head_current_scaling); everything else as cs33.
+_CS35 = {**_CS33, "lm_head_cs": True, "env": {**_CS33["env"], "LLADA_LM_HEAD_RECIPE": "current"}}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -193,6 +200,7 @@ PRESETS = {
     "cs2_fp8cs_all_layers": _CS2,
     "cs3_fp8cs_all_layers_fp8_params": _CS3,
     "cs33_cs23_rope_bwd_fp8": _CS33,
+    "cs35_cs33_lm_head_cs": _CS35,
 }
 
 
@@ -235,6 +243,53 @@ def _enable_fp8_lm_head() -> None:
 
     fp8_utils.is_mxfp8_output_proj_active = fp8_lm_head_active
     gpt_model.is_mxfp8_output_proj_active = fp8_lm_head_active
+
+
+def _lm_head_current_scaling() -> None:
+    """Run the TE LM head under per-tensor current scaling while the rest of the model keeps the outer recipe.
+
+    TELMHeadColumnParallelLinear.forward enters `get_fp8_context(self.config)` (imported from fp8_utils at call
+    time), which builds the configured (delayed) recipe. While the head's forward runs, that name returns a
+    Float8CurrentScaling autocast instead; the backward GEMMs use the recipe captured in the forward. Active only
+    when LLADA_LM_HEAD_RECIPE=current (preset env), so one process can build presets with and without it.
+    """
+    import functools
+    import os
+
+    import megatron.core.fp8_utils as fp8_utils
+    import transformer_engine.pytorch as te
+    from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
+    from transformer_engine.common.recipe import Float8CurrentScaling, Format
+
+    if getattr(TELMHeadColumnParallelLinear.forward, "_lm_head_cs", False):
+        return
+    recipe = Float8CurrentScaling(fp8_format=Format.HYBRID)
+    orig_fwd = TELMHeadColumnParallelLinear.forward
+    stats = {"calls": 0}
+
+    def cs_context(config, *args, **kwargs):
+        if not getattr(config, "fp8", False):
+            return orig_ctx(config, *args, **kwargs)
+        return te.fp8_autocast(enabled=True, fp8_recipe=recipe, fp8_group=None)
+
+    orig_ctx = fp8_utils.get_fp8_context
+
+    @functools.wraps(orig_fwd)
+    def forward(self, *args, **kwargs):
+        if os.environ.get("LLADA_LM_HEAD_RECIPE") != "current":
+            return orig_fwd(self, *args, **kwargs)
+        stats["calls"] += 1
+        if stats["calls"] == 1:
+            print("[lm_head_cs] LM head under nested Float8CurrentScaling (HYBRID)", flush=True)
+        saved = fp8_utils.get_fp8_context
+        fp8_utils.get_fp8_context = cs_context
+        try:
+            return orig_fwd(self, *args, **kwargs)
+        finally:
+            fp8_utils.get_fp8_context = saved
+
+    forward._lm_head_cs = True
+    TELMHeadColumnParallelLinear.forward = forward
 
 
 def main() -> None:
@@ -284,6 +339,8 @@ def main() -> None:
     _apply_preset_env(preset)
     if preset.get("fp8_lm_head"):
         _enable_fp8_lm_head()
+    if preset.get("lm_head_cs"):
+        _lm_head_current_scaling()
     if preset.get("rope_fp8"):
         import rope_fp8  # lambda/dllm/rope_fp8.py (script dir is on sys.path)
 
