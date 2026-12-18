@@ -1,0 +1,187 @@
+"""Fused RoPE backward + FP8 delayed-scaling cast of dQKV for linear_qkv's backward (preset cs33, llada-v1-rope-bwd-fp8).
+
+Stock path (cs23), per layer per micro-batch, after the attention backward produces dQ, dK, dV (bf16 [S, B, H, D]):
+  1. TE fused_qkv_rope_backward: read dQ/dK/dV, recompute sin/cos of the RoPE angles per element, write dQKV (bf16,
+     [S, B, H*3D], the layout of linear_qkv's output)                       ~512 us at S 8192, B 3, H 32, D 128
+  2. linear_qkv backward (TE _LayerNormLinear): read dQKV, delayed-scaling cast to FP8 E5M2 for the dgrad / wgrad
+     GEMMs (scale from the amax history, amax recorded in the same kernel)    ~138 us
+This path: one Triton kernel reads dQ/dK/dV once, applies the inverse rotation with cached cos/sin tables (the same
+cache rope_fp8's forward uses), rounds to bf16 exactly where TE writes its bf16 dQKV, and writes FP8 with linear_qkv's
+own grad-output quantizer (x * scale, saturate to the format max, atomic max of |x| into the quantizer's amax).
+TE's grad_output_preprocess skips quantization for a gradient that is already a Float8Tensor, so the GEMMs consume it
+directly. Bytes: 3 x 2 B read + 3 x 1 B written per element, vs 3 x 2 + 3 x 2 (+ trig) and 3 x 2 + 3 x 1.
+
+Math (non-interleaved RoPE, angles f, c = cos f, s = sin f; forward o1 = x1 c - x2 s, o2 = x2 c + x1 s):
+  dx1 = dy1 c + dy2 s,   dx2 = dy2 c - dy1 s,   dv passes through.
+
+Scope: rope_fp8's fused path (MHA, sbhd, split [D, D, D]) with linear_qkv under TE delayed scaling (Float8Quantizer)
+and a bf16 dQ/dK/dV. Anything else returns None and rope_fp8 runs the stock TE backward.
+"""
+
+import torch
+import triton
+import triton.language as tl
+
+stats = {"fused": 0, "fallback": 0}
+CFG = {"BLOCK_R": 16, "num_warps": 4, "progs_per_sm": 16}  # job 43855 (1 B200): 170 us vs TE rope bwd 491 + cast 134 us
+
+_last_qkv = {"module": None}  # linear_qkv that produced the mixed QKV currently being RoPE'd (set by its forward)
+
+
+@triton.jit
+def _rope_bwd_cast_kernel(
+    dq_ptr, dk_ptr, dv_ptr, cos_ptr, sin_ptr, out_ptr, scale_ptr, amax_ptr, scale_inv_ptr,
+    n_rows, B, H,
+    sq_s, sq_b, sq_h, sk_s, sk_b, sk_h, sv_s, sv_b, sv_h,
+    FMAX: tl.constexpr, D: tl.constexpr, BLOCK_R: tl.constexpr,
+):
+    # Persistent grid: each program walks row tiles with a grid stride and issues one amax atomic at the end.
+    HALF: tl.constexpr = D // 2
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    scale = tl.load(scale_ptr)
+    if pid == 0:
+        tl.store(scale_inv_ptr, 1.0 / scale)
+    c = tl.arange(0, HALF)
+    a = tl.zeros([], tl.float32)
+    n_tiles = tl.cdiv(n_rows, BLOCK_R)
+    for t in range(pid, n_tiles, nprog):
+        rows = t * BLOCK_R + tl.arange(0, BLOCK_R)  # row = (s * B + b) * H + h
+        ok = rows < n_rows
+        m = ok[:, None]
+        h = rows % H
+        sb = rows // H
+        b = sb % B
+        s = sb // B
+        s64, b64, h64 = s.to(tl.int64), b.to(tl.int64), h.to(tl.int64)
+        fb = s64[:, None] * D
+        cos1 = tl.load(cos_ptr + fb + c[None, :], mask=m, other=0.0)
+        cos2 = tl.load(cos_ptr + fb + HALF + c[None, :], mask=m, other=0.0)
+        sin1 = tl.load(sin_ptr + fb + c[None, :], mask=m, other=0.0)
+        sin2 = tl.load(sin_ptr + fb + HALF + c[None, :], mask=m, other=0.0)
+        qo = (s64 * sq_s + b64 * sq_b + h64 * sq_h)[:, None]
+        ko = (s64 * sk_s + b64 * sk_b + h64 * sk_h)[:, None]
+        vo = (s64 * sv_s + b64 * sv_b + h64 * sv_h)[:, None]
+        q1 = tl.load(dq_ptr + qo + c[None, :], mask=m, other=0.0).to(tl.float32)
+        q2 = tl.load(dq_ptr + qo + HALF + c[None, :], mask=m, other=0.0).to(tl.float32)
+        k1 = tl.load(dk_ptr + ko + c[None, :], mask=m, other=0.0).to(tl.float32)
+        k2 = tl.load(dk_ptr + ko + HALF + c[None, :], mask=m, other=0.0).to(tl.float32)
+        v1 = tl.load(dv_ptr + vo + c[None, :], mask=m, other=0.0).to(tl.float32)
+        v2 = tl.load(dv_ptr + vo + HALF + c[None, :], mask=m, other=0.0).to(tl.float32)
+        # inverse rotation in fp32, rounded to bf16 where TE writes its bf16 dQKV
+        gq1 = (q1 * cos1 + q2 * sin2).to(tl.bfloat16).to(tl.float32)
+        gq2 = (q2 * cos2 - q1 * sin1).to(tl.bfloat16).to(tl.float32)
+        gk1 = (k1 * cos1 + k2 * sin2).to(tl.bfloat16).to(tl.float32)
+        gk2 = (k2 * cos2 - k1 * sin1).to(tl.bfloat16).to(tl.float32)
+        mx = tl.maximum(tl.maximum(tl.abs(gq1), tl.abs(gq2)), tl.maximum(tl.abs(gk1), tl.abs(gk2)))
+        mx = tl.maximum(mx, tl.maximum(tl.abs(v1), tl.abs(v2)))
+        a = tl.maximum(a, tl.max(tl.where(m, mx, 0.0)))
+        o = rows.to(tl.int64)[:, None] * (3 * D)  # mixed layout: per head [q | k | v]
+        ty = out_ptr.dtype.element_ty
+        tl.store(out_ptr + o + c[None, :], tl.clamp(gq1 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + HALF + c[None, :], tl.clamp(gq2 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + D + c[None, :], tl.clamp(gk1 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + D + HALF + c[None, :], tl.clamp(gk2 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + 2 * D + c[None, :], tl.clamp(v1 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + 2 * D + HALF + c[None, :], tl.clamp(v2 * scale, -FMAX, FMAX).to(ty), mask=m)
+    tl.atomic_max(amax_ptr, a, sem="relaxed")
+
+
+def _fp8_info(tex_dtype):
+    import transformer_engine_torch as tex
+
+    return {
+        tex.DType.kFloat8E4M3: (torch.float8_e4m3fn, 448.0),
+        tex.DType.kFloat8E5M2: (torch.float8_e5m2, 57344.0),
+    }.get(tex_dtype)
+
+
+def rope_bwd_cast(dq, dk, dv, cos, sin, quantizer, out_shape=None):
+    """dq/dk/dv [S, B, H, D] bf16 (any strides, unit last dim); cos/sin [S2 >= S, D] fp32 contiguous.
+
+    Returns a Float8Tensor [S, B, H*3*D] (mixed QKV layout; `out_shape` reshapes it, e.g. MCore's [S, B, H, 3*D])
+    quantized with `quantizer` (delayed scaling)."""
+    from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor
+
+    S, B, H, D = dq.shape
+    tdt, fmax = _fp8_info(quantizer.dtype)
+    out = torch.empty((S, B, H * 3 * D), dtype=tdt, device=dq.device)
+    scale_inv = torch.empty(1, dtype=torch.float32, device=dq.device)
+    n_rows = S * B * H
+    n_sm = torch.cuda.get_device_properties(dq.device).multi_processor_count
+    br = CFG["BLOCK_R"]
+    grid = (min(triton.cdiv(n_rows, br), n_sm * CFG["progs_per_sm"]),)
+    _rope_bwd_cast_kernel[grid](
+        dq, dk, dv, cos, sin, out, quantizer.scale, quantizer.amax, scale_inv, n_rows, B, H,
+        dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1), dk.stride(2),
+        dv.stride(0), dv.stride(1), dv.stride(2),
+        FMAX=fmax, D=D, BLOCK_R=br, num_warps=CFG["num_warps"],
+    )
+    if out_shape is not None:
+        out = out.view(out_shape)
+    return Float8Tensor(shape=out.shape, dtype=torch.bfloat16, data=out.view(torch.uint8), fp8_scale_inv=scale_inv,
+                        fp8_dtype=quantizer.dtype, requires_grad=False, data_transpose=None, quantizer=quantizer)
+
+
+def _grad_quantizer(module):
+    """linear_qkv's grad-output quantizer when it runs under delayed scaling, else None."""
+    from transformer_engine.pytorch.constants import FP8BwdTensorIdx
+    from transformer_engine.pytorch.tensor.float8_tensor import Float8Quantizer
+
+    if module is None or not getattr(module, "fp8", False):
+        return None
+    qs = getattr(module, "quantizers", {}).get("scaling_bwd") or []
+    idx = int(FP8BwdTensorIdx.GRAD_OUTPUT1)
+    q = qs[idx] if len(qs) > idx else None
+    if type(q) is not Float8Quantizer or _fp8_info(q.dtype) is None:
+        return None
+    return q
+
+
+def backward(module, grads, freqs4d, D, shape=None):
+    """Called by rope_fp8.RopeQKVFP8.backward. Returns the FP8 dQKV, or None to use the stock TE path."""
+    import rope_fp8
+
+    q = _grad_quantizer(module)
+    ok = (
+        q is not None
+        and all(g.dtype == torch.bfloat16 and g.dim() == 4 and g.stride(-1) == 1 for g in grads)
+        and grads[0].shape == grads[1].shape == grads[2].shape
+        and grads[0].shape[-1] == D
+        and freqs4d.shape[-1] == D
+    )
+    if not ok:
+        if stats["fallback"] == 0:
+            why = "no delayed-scaling grad quantizer" if q is None else "tensor layout/dtype"
+            print(f"[rope_bwd_fp8] fallback to TE RoPE backward ({why})", flush=True)
+        stats["fallback"] += 1
+        return None
+    if stats["fused"] == 0:
+        print(f"[rope_bwd_fp8] fused RoPE backward + FP8 {q.dtype} cast active (shape {tuple(grads[0].shape)}, "
+              f"strides {[tuple(g.stride()) for g in grads]})", flush=True)
+    stats["fused"] += 1
+    cos, sin = rope_fp8._cos_sin(freqs4d.reshape(freqs4d.shape[0], freqs4d.shape[-1]))
+    return rope_bwd_cast(*grads, cos, sin, q, out_shape=shape)
+
+
+def install() -> None:
+    """Record which linear_qkv produced the QKV being RoPE'd and route rope_fp8's backward here.
+
+    Must run after rope_fp8.install(). TELayerNormColumnParallelLinear is linear_qkv in this model (fc1 lives in the
+    op-fuser MLP, the LM head is TELMHeadColumnParallelLinear)."""
+    import functools
+
+    import rope_fp8
+    from megatron.core.extensions.transformer_engine import TELayerNormColumnParallelLinear
+
+    orig = TELayerNormColumnParallelLinear.forward
+
+    @functools.wraps(orig)
+    def forward(self, *args, **kwargs):
+        _last_qkv["module"] = self
+        return orig(self, *args, **kwargs)
+
+    TELayerNormColumnParallelLinear.forward = forward
+    # The RoPE forward stores the producing module in its ctx (the backward runs layers in reverse order).
+    rope_fp8.CTX_HOOK = lambda: _last_qkv["module"]
+    rope_fp8.BWD_HOOK = backward

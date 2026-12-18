@@ -118,6 +118,10 @@ CFG = {
     "cast_warps": int(os.getenv("LLADA_ROPE_FP8_CAST_WARPS", "4")),
 }
 _trig_cache = {}
+# Optional backward override (rope_bwd_fp8.install): CTX_HOOK() runs in the forward and its result is kept in the
+# autograd ctx; BWD_HOOK(obj, (dq, dk, dv), freqs4d, D, shape) returns dQKV (shape of the mixed QKV input) or None for the stock TE backward.
+CTX_HOOK = None
+BWD_HOOK = None
 
 
 def _cos_sin(freqs: torch.Tensor):
@@ -185,6 +189,8 @@ class RopeQKVFP8(torch.autograd.Function):
         )
         ctx.save_for_backward(freqs4d)
         ctx.D = D
+        ctx.hook_obj = CTX_HOOK() if CTX_HOOK is not None else None
+        ctx.in_shape = mixed_qkv.shape
         return q, k, v
 
     @staticmethod
@@ -200,6 +206,10 @@ class RopeQKVFP8(torch.autograd.Function):
                 g = g.dequantize()
             grads.append(g.contiguous())
         D = ctx.D
+        if BWD_HOOK is not None:
+            dqkv = BWD_HOOK(ctx.hook_obj, (dq, dk, dv), freqs4d, D, ctx.in_shape)  # rope_bwd_fp8 (preset rope_bwd_fp8)
+            if dqkv is not None:
+                return dqkv, None, None, None
         dqkv = tex.fused_qkv_rope_backward(
             *grads, freqs4d, freqs4d, [D, D, D], QKVFormat["sbhd"], False, 1, 0
         )

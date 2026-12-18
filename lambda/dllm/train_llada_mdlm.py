@@ -157,6 +157,10 @@ _CS22 = {**_CS21, "swiglu_fp8": True}
 # single-GPU bench: 5.475 vs 5.59 ms per call. Needs this branch's fa4_fp8_bwd.patch (fp8_ds_amax argument).
 _CS23 = {**_CS22, "env": {**_CS22["env"], "FA4_DS_AMAX_EVERY": "8"}}
 
+# cs23 + RoPE backward fused with linear_qkv's delayed-scaling FP8 grad cast (llada-v1-rope-bwd-fp8; rope_bwd_fp8.py):
+# one Triton kernel replaces TE fused_qkv_rope_backward (~512 us, recomputes sin/cos per element) + the dQKV cast (~138 us).
+_CS33 = {**_CS23, "rope_bwd_fp8": True}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -188,6 +192,7 @@ PRESETS = {
     "cs1_fp8cs_recipe": _CS1,
     "cs2_fp8cs_all_layers": _CS2,
     "cs3_fp8cs_all_layers_fp8_params": _CS3,
+    "cs33_cs23_rope_bwd_fp8": _CS33,
 }
 
 
@@ -295,6 +300,10 @@ def main() -> None:
         import swiglu_fp8  # lambda/dllm/swiglu_fp8.py
 
         swiglu_fp8.install()
+    if preset.get("rope_bwd_fp8"):
+        import rope_bwd_fp8  # lambda/dllm/rope_bwd_fp8.py; hooks rope_fp8's backward (after rope_fp8.install)
+
+        rope_bwd_fp8.install()
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     # LLaDA is bidirectional: never build/ship the dataset's causal mask (MDLMStep passes attention_mask=None).
     cfg.dataset.skip_getting_attention_mask_from_dataset = True
