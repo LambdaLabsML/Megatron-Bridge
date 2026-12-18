@@ -476,6 +476,36 @@ RMSNorm backward with TE's op fuser (MakeExtraOutput -> BackwardAddRMSNorm, line
 4-layer profile removes 0.68 ms of adds per micro-batch, but `rmsnorm_bwd_add` costs 0.62 ms more than
 `rmsnorm_bwd`, so the net is ~0.
 
+## llada-v1-lm-head-cs (2026-12-18) - LM head on per-tensor current scaling (cs35)
+
+The LM head's dlogits carry MDLM's 1/t loss weight, so they jump by up to 100x between micro-batches and saturate
+under delayed scaling. cs35 runs only the output layer under a nested `Float8CurrentScaling` autocast
+(`LLADA_LM_HEAD_RECIPE=current`); the 32 transformer layers stay on delayed scaling.
+
+Gradient fidelity vs a BF16 reference (`fidelity.py`, job 43850, 48 C4-validation micro-batches of 8192 tokens;
+two BF16 runs with different mask samples differ by rel 0.92):
+
+| run | all-param grad rel err | cos | LM head grad rel | layers 27-31 rel |
+|---|---|---|---|---|
+| cs23 | 0.867 | 0.62 | 1.23 | 0.68 |
+| cs32 = cs23 + LM head current scaling | **0.764** | **0.71** | **0.87** | **0.54** |
+
+Forward activations of all 32 layers are bitwise identical to cs23; only the head changes.
+
+Speed, 4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating order:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) |
+|---|---|---|---|---|
+| cs33 | 43863 | 31.41 | 33,642 | 1895.0 |
+| cs35 = cs33 + LM head current scaling | 43864 | 31.34 | 33,716 | 1899.2 |
+| cs33 | 43865 | 31.35 | 33,705 | 1898.6 |
+| cs35 | 43866 | 31.38 | 33,674 | 1896.8 |
+
+No speed cost (within noise). Iteration-10 losses 11.806-11.808 for both.
+
+Not adopted (local, cs36): delayed scaling for the attention QKV cast fused into the RoPE forward. 13% of calls
+saturate (max amax/scale-source ratio 1.19) for ~0.1% speed.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
