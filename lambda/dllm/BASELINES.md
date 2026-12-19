@@ -575,6 +575,43 @@ path (job 44095: y, dx, dW1, dW2, dgamma bitwise equal). The rounding needs inli
 epilogue vectorizer: the backward kernel takes 3,190 us (2.2x the unfused path), MLP forward + backward 10,281 us.
 The one-code differences of the fast epilogues are within FP8 noise, so they are kept.
 
+## llada-v1-lmhead-pad-ce + llada-v1-embed-fast (2026-12-19) - redundant per-micro-batch work around the LM head and the embedding (cs41-cs43)
+
+A profile of cs37 (job 44024) showed work whose result is discarded or rewritten. Same math in each case; only
+how a tensor is produced or written changes.
+
+- cs41 (`masked_logits_pad_ce`, llada-v1-lmhead-pad-ce): the masked-logits LM head pads the gathered rows to a
+  multiple of 16 for the FP8 GEMM and then sliced the logits [n + pad, V] back to n rows, whose backward zero-fills
+  a 3 GB gradient (~0.5 ms per micro-batch). The labels are now padded instead and the per-token CE [n + pad] is
+  sliced, so no logits-sized copy or fill remains.
+- cs42 (`embed_ids_t`, llada-v1-embed-fast): Megatron's embedding looks up [b, s] ids and transposes the
+  [b, s, h] output to [s, b, h] (a copy forward and backward, 0.25 + 0.29 ms). Transposing the ids (int64, 98 KB)
+  before the lookup gives the same [s, b, h] tensor directly.
+- cs43 (`embed_sparse_wgrad`): Megatron's fused embedding wgrad covers 3,073-8,192 tokens per call; at 24,576
+  tokens it falls back to `embedding_dense_backward` (a dense [V, h] fp32 gradient) plus `main_grad.add_` over
+  all 126,464 rows, ~2.3 ms per micro-batch. `embed_fast.install_sparse_wgrad` adds the gradient rows of the
+  tokens present straight into main_grad: a Triton atomic row scatter-add, with the [MASK] row (about half the
+  tokens) done as one (ids == MASK) x grad GEMV to avoid atomic contention. It is a different way of writing the
+  same dense gradient: rows of tokens absent from the batch get zero in both. The model, optimizer (dense
+  AdamW on every row) and FLOP count are unchanged (the embedding is not counted).
+
+Checks: unit test (job 44100) rel err vs fp64 1.17e-3 (dense path 1.23e-3), untouched rows unchanged, 126 vs
+3,201 us (fp32 main_grad) and 90 vs 1,989 us (bf16). 1-GPU 4-layer smokes (jobs 44101-44104): iterations 1-2
+losses identical to cs39 for cs41/cs42/cs43, later ones within 1e-3; profiles show the fill (cs41), both
+transpose copies (cs42) and the dense embedding backward (cs43) gone, 4.4 ms less per 2 micro-batches in total.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating order (cs41 and cs42 are each too small to
+separate from noise on their own and were measured as part of cs43):
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) |
+|---|---|---|---|---|
+| cs39 | 44106 | 30.97 | 34,123 | 1922.1 |
+| cs43 = cs39 + cs41 + cs42 + sparse embedding wgrad | 44107 | 30.85 | 34,253 | 1929.4 |
+| cs39 | 44109 | 31.00 | 34,089 | 1920.2 |
+| **cs43** | 44110 | **30.84** | **34,261 (+0.5%)** | **1929.9** |
+
+cs43 vs the adjacent cs39: +0.38% and +0.50% tok/s. Iteration-10 losses 11.8076-11.8084 for both.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -600,7 +637,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs23 + amax(dS) on every 8th attention backward | 43521 | 516 | 32.02 | 33,002 | 2.30x | 1858.9 (masked-logit count) |
 | cs33 + fused RoPE backward + dQKV FP8 cast | 43862 | 516 | 31.45 | 33,599 | 2.34x | 1892.6 (masked-logit count) |
 | cs37 + fc1 GEMM with SwiGLU + FP8 cast epilogue (and cs35 LM head current scaling) | 44030 | 516 | 31.29 | 33,768 | 2.35x | 1902.1 (masked-logit count) |
-| **cs39 + fc2 dgrad GEMM with dSwiGLU + FP8 cast epilogue** | 44099 | 516 | 30.95 | **34,145** | **2.38x** | 1923.3 (masked-logit count) |
+| cs39 + fc2 dgrad GEMM with dSwiGLU + FP8 cast epilogue | 44099 | 516 | 30.95 | 34,145 | 2.38x | 1923.3 (masked-logit count) |
+| **cs43 + CE-side LM-head padding, embedding without layout copy / dense wgrad** | 44110 | 516 | 30.84 | **34,261** | **2.39x** | 1929.9 (masked-logit count) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
