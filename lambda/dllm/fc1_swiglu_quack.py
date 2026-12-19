@@ -15,10 +15,16 @@ and writes the usual [gate | up] gradient, so fc1's backward is unchanged.
 
 import torch
 
-from quack.activation import swiglu
-from quack.epilogue.frontend import gemm_epilogue
-from quack.epilogue.math import pack, unpack
-from quack.epilogue.ops import ColVecReduce, Scalar
+import quack_mixed_fp8
+
+quack_mixed_fp8.install()  # before any quack GEMM module import (fc2_dswiglu_quack needs mixed E5M2 x E4M3)
+
+from quack.activation import swiglu  # noqa: E402
+from quack.epilogue.frontend import gemm_epilogue  # noqa: E402
+from quack.epilogue.math import pack, unpack  # noqa: E402
+from quack.epilogue.ops import ColVecReduce, Scalar  # noqa: E402
+
+import quack_ptx as qp  # noqa: E402
 
 
 @gemm_epilogue(
@@ -33,7 +39,25 @@ def fc1_swiglu_fp8_epi(acc, alpha, yscale):
     return {"D": pack(g, u), "y8": y * yscale, "amax": (y, y)}
 
 
-def fc1_swiglu(x8, w8, alpha, y_scale, y_amax, y_dtype=torch.float8_e4m3fn, tuned=False, h=None, y8=None, config=None):
+@gemm_epilogue(
+    outputs=("y8",),
+    ops={"alpha": Scalar("alpha"), "yscale": Scalar("yscale")},
+    reduces={"amax": ColVecReduce("amax", combine="max_abs")},
+    mode="acc_pair",
+    vectorize=False,  # the SM100 loop vectorizer rejects inline asm (quack_ptx)
+)
+def fc1_swiglu_fp8_epi_exact(acc, alpha, yscale):
+    """As fc1_swiglu_fp8_epi, but SwiGLU from the bf16-rounded h with swiglu_fp8's Triton instruction sequence,
+    so y8 / amax match the unfused cuBLAS + swiglu_fwd path byte for byte (the fp32 version differs by one FP8
+    code on ~2% of elements)."""
+    g, u = unpack(acc * alpha)
+    g, u = qp.round_bf16(g), qp.round_bf16(u)
+    y = qp.silu_mul_triton(g, u)
+    return {"D": pack(g, u), "y8": y * yscale, "amax": (y, y)}
+
+
+def fc1_swiglu(x8, w8, alpha, y_scale, y_amax, y_dtype=torch.float8_e4m3fn, tuned=False, h=None, y8=None, config=None,
+               exact=False):
     """x8 (M, K) fp8, w8 (2F, K) fp8 [gate; up], alpha / y_scale / y_amax 1-element fp32 CUDA tensors.
     Returns h (M, 2F) bf16 interleaved (gate_j, up_j), y8 (M, F) fp8, y_scale_inv (1,) fp32; y_amax updated in place (running max)."""
     M, N = x8.shape[0], w8.shape[0]
@@ -41,7 +65,8 @@ def fc1_swiglu(x8, w8, alpha, y_scale, y_amax, y_dtype=torch.float8_e4m3fn, tune
         h = torch.empty(M, N, dtype=torch.bfloat16, device=x8.device)
     if y8 is None:
         y8 = torch.empty(M, N // 2, dtype=y_dtype, device=x8.device)
-    res = fc1_swiglu_fp8_epi(
+    epi = fc1_swiglu_fp8_epi_exact if exact else fc1_swiglu_fp8_epi
+    res = epi(
         x8,
         w8.t(),
         None,

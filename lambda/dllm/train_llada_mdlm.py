@@ -177,6 +177,11 @@ _CS37 = {**_CS35, "fc1_swiglu": True}
 # cs37 with quack's fc1 config pinned to 256x256 tiles, cluster 2x1 (2-CTA MMA), static persistent
 # (sweep_fc1_quack.py job 44016: fastest of 35 configs, ~0.82x of cuBLAS + SwiGLU in a noisy run)
 _CS38 = {**_CS37, "env": {**_CS37.get("env", {}), "LLADA_FC1_QUACK_CFG": "256,256,2,1,0"}}
+# cs37 + fc2 dgrad GEMM with dSwiGLU + FP8 cast of fc1's grad in its epilogue (llada-v1-fc2-dswiglu;
+# fc2_dswiglu_fp8.py + fc2_dswiglu_quack.py): the epilogue reads the interleaved h as C, so the bf16 fc2 dgrad output
+# and the separate dSwiGLU kernel go away. TE op-fuser backward fusion (SwiGLU + fc2); fc2 wgrad unchanged.
+# dSwiGLU in fp32 from the fp32 dgrad accumulator (quack's dswiglu).
+_CS39 = {**_CS37, "fc2_dswiglu": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -213,6 +218,7 @@ PRESETS = {
     "cs35_cs33_lm_head_cs": _CS35,
     "cs37_cs35_fc1_swiglu": _CS37,
     "cs38_cs37_quack_256x256": _CS38,
+    "cs39_cs37_fc2_dswiglu": _CS39,
 }
 
 
@@ -373,6 +379,10 @@ def main() -> None:
         import fc1_swiglu_fp8  # lambda/dllm/fc1_swiglu_fp8.py
 
         fc1_swiglu_fp8.install()
+    if preset.get("fc2_dswiglu"):
+        import fc2_dswiglu_fp8  # lambda/dllm/fc2_dswiglu_fp8.py; needs fc1_swiglu's interleaved h
+
+        fc2_dswiglu_fp8.install()
     if preset.get("rope_bwd_fp8"):
         import rope_bwd_fp8  # lambda/dllm/rope_bwd_fp8.py; hooks rope_fp8's backward (after rope_fp8.install)
 

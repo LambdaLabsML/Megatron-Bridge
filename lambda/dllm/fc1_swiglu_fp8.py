@@ -154,6 +154,7 @@ def fc1_swiglu(x8, w8, scale, y_scale, y_amax, y_dtype=torch.float8_e4m3fn, cfg=
 # ---------------------------------------------------------------------------------------------------------------------
 stats = {"fused": 0, "fallback": 0}
 BACKEND = os.environ.get("LLADA_FC1_BACKEND", "quack")
+EXACT = os.environ.get("LLADA_FC1_EXACT", "0") == "1"  # quack epilogue with swiglu_fp8's exact arithmetic
 # LLADA_FC1_BACKEND=quack (default): fc1_swiglu_quack (CuTe-DSL GEMM, cuBLAS-speed mainloop) writes h interleaved
 # (gate_j, up_j); SwiGLU saves it as an (..., F, 2) view and swiglu_fp8's backward hook runs dswiglu_interleaved.
 # LLADA_FC1_BACKEND=triton: the Triton kernel above (slower GEMM, kept for reference).
@@ -231,7 +232,8 @@ def _make_fused_op_class():
                 import fc1_swiglu_quack
 
                 h, y8, y_scale_inv = fc1_swiglu_quack.fc1_swiglu(x8, w8, scale, q.scale, q.amax,
-                                                                 y_dtype=fp8_torch[q.dtype], config=QUACK_CFG)
+                                                                 y_dtype=fp8_torch[q.dtype], config=QUACK_CFG,
+                                                                 exact=EXACT)
                 h = h.view(*lead, F, 2)  # interleaved: picked up by swiglu_fp8.dswiglu_interleaved
             else:
                 h, y8, y_scale_inv = fc1_swiglu(x8, w8, scale, q.scale, q.amax, y_dtype=fp8_torch[q.dtype])
@@ -244,7 +246,7 @@ def _make_fused_op_class():
                 sctx.prev_op_grad_output_quantizer = args.grad_output_quantizer
             if stats["fused"] == 0:
                 print(f"[fc1_swiglu] fused fc1 GEMM + SwiGLU + FP8 cast active (x {tuple(x.shape)}, "
-                      f"w {tuple(w8.shape)}, backend {BACKEND}, cfg {QUACK_CFG if BACKEND == 'quack' else CFG})", flush=True)
+                      f"w {tuple(w8.shape)}, backend {BACKEND}, exact {EXACT}, cfg {QUACK_CFG if BACKEND == 'quack' else CFG})", flush=True)
             stats["fused"] += 1
             return y, [(), ()]
 
