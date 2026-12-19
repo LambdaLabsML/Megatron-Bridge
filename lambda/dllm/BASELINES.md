@@ -681,6 +681,36 @@ Checks:
 cs45 vs the adjacent cs44: +0.37% and +0.57% tok/s (mean +0.47%). Iteration-10 losses 11.8080-11.8083 (cs44
 11.8078-11.8086).
 
+## llada-v1-residual-fwd-add (2026-12-19) - residual add folded into the O-proj and fc2 forward GEMMs (cs46)
+
+Each layer adds the residual after O-proj and after fc2 in a separate bandwidth-bound kernel: it reads two
+[tokens, 4096] BF16 tensors and writes one. `residual_fwd_add.py` registers a TE op-fuser fusion,
+`ForwardLinearAddC`, for BasicLinear + AddExtraInput(in_place=False). The FP8 GEMM is quack's `gemm_add`
+(D = alpha*A@B + C), which reads the residual C in its epilogue and writes the sum to a new tensor. The residual
+itself is left unchanged, so the next norm's saved input is intact; this is why TE's own in-place fusion could not
+be used. Megatron's bias-dropout-add is skipped for those outputs, which is safe because there is no bias and
+hidden dropout is 0 (both asserted). The backward is unchanged: AddExtraInput passes grad_output to both inputs.
+
+Checks:
+- Microbenchmark (job 44130): error vs FP32 matches cuBLAS GEMM + add (1.49e-3 O-proj, 1.63e-3 fc2), and 99% of
+  outputs are bitwise equal. O-proj 279-320 us vs 340-409 us; fc2 797-940 us vs 1,005-1,194 us.
+- 1-GPU 4-layer smoke (job 44133): losses within cs44's run-to-run spread; iteration-1 grad norm 4.735 (cs44
+  4.740).
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating:
+
+| run | job | step s | data tok/s/GPU | TF/GPU |
+|---|---|---|---|---|
+| cs44 | 44136 | 30.75 | 34,370 | 1920.6 |
+| **cs46 = cs44 + GEMM + residual add** | 44137 | **30.64** | **34,492 (+0.35%)** | **1927.4** |
+| cs44 | 44138 | 30.71 | 34,409 | 1922.7 |
+| cs46 | 44139 | 30.64 | 34,490 (+0.24%) | 1927.3 |
+
+cs46 vs the adjacent cs44: +0.35% and +0.24% tok/s (mean +0.29%). The FLOP count is unchanged. Iteration-10
+losses 11.7994-11.8000 (cs44 11.8080-11.8086). That gap is 0.07% and comes from rounding: the residual add
+now rounds once in the GEMM epilogue instead of rounding the GEMM output first. It is inside the spread seen
+at earlier iterations (cs46 is higher than cs44 at iterations 8-9): iteration 3 of two cs44 runs differed by 1.2e-2 in the 4-layer smoke.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -709,7 +739,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs39 + fc2 dgrad GEMM with dSwiGLU + FP8 cast epilogue | 44099 | 516 | 30.95 | 34,145 | 2.38x | 1923.3 (masked-logit count) |
 | cs43 + CE-side LM-head padding, embedding without layout copy / dense wgrad | 44110 | 516 | 30.84 | 34,261 | 2.39x | 1929.9 (masked-logit count) |
 | cs44 + last layer's MLP / final norm / LM head on masked rows only | 44108 | 516 | 30.65 | 34,478 | 2.40x | 1926.6 (performed FLOPs) |
-| **cs45 + last layer's attention queries / O-proj / residual on masked rows only** | 44145 | 516 | 30.55 | **34,595** | **2.41x** | 1924.5 (performed FLOPs) |
+| cs45 + last layer's attention queries / O-proj / residual on masked rows only | 44145 | 516 | 30.55 | 34,595 | 2.41x | 1924.5 (performed FLOPs) |
+| cs46 + residual add folded into the O-proj / fc2 forward GEMMs (on cs44, not cs45) | 44137 | 516 | 30.64 | 34,492 | 2.40x | 1927.4 (performed FLOPs) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
