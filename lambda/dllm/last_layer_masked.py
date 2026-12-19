@@ -24,6 +24,10 @@ def install() -> None:
 
     def _forward_mlp(self, hidden_states, inference_context=None, **kwargs):
         sel = sel_state["sel"]
+        if sel is not None and sel_state.get("pre_gathered") and self.layer_number == self.config.num_layers:
+            sel_state["pre_gathered"] = False  # last_layer_attn_masked.py already gathered the rows (and set n)
+            stats["gathered"] += 1
+            return orig(self, hidden_states, inference_context, **kwargs)
         if sel is None or self.layer_number != self.config.num_layers or hidden_states.shape[:2] != sel.shape:
             stats["passthrough"] += 1
             return orig(self, hidden_states, inference_context, **kwargs)

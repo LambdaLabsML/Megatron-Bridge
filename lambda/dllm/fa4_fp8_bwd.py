@@ -71,7 +71,7 @@ def _why_not(a):
         return f"fp8={a.fp8} qkv_type={a.qkv_type}"
     if a.qkv_layout not in ("sbhd_sbhd_sbhd", "bshd_bshd_bshd"):
         return f"qkv_layout {a.qkv_layout}"
-    if a.attn_mask_type != "no_mask" or a.attn_bias_type != "no_bias" or (a.dropout_p or 0.0) != 0.0:
+    if a.attn_mask_type not in ("no_mask", "padding") or a.attn_bias_type != "no_bias" or (a.dropout_p or 0.0) != 0.0:
         return f"mask {a.attn_mask_type} bias {a.attn_bias_type} dropout {a.dropout_p}"
     if a.softmax_type != "vanilla" or (a.window_size is not None and tuple(a.window_size) not in ((-1, -1), (-1, 0))):
         return f"softmax {a.softmax_type} window {a.window_size}"
@@ -83,6 +83,11 @@ def _why_not(a):
         return f"dO type {type(a.grad_output).__name__} {getattr(a.grad_output, 'dtype', None)}"
     if a.out is None or a.out.dtype != torch.bfloat16 or a.softmax_stats is None:
         return "no bf16 O / stats"
+    if a.attn_mask_type == "padding" and (
+            a.cu_seqlens_q is None or a.cu_seqlens_kv is None
+            or a.cu_seqlens_q_padded not in (None, a.cu_seqlens_q)  # TE passes the unpadded tensor itself (sbhd)
+            or a.cu_seqlens_kv_padded not in (None, a.cu_seqlens_kv)):
+        return "padding without plain cu_seqlens"
     for t in (a.q_fp8, a.k_fp8, a.v_fp8):
         if t is None or _e4m3_data(t) is None or t.shape[-1] != 128:
             return "Q/K/V not E4M3 Float8Tensor with head dim 128"
@@ -136,6 +141,11 @@ def _impl(args):
     _calls[key] = n + 1
     do_amax = n % every == 0
     extra = {} if every == 1 else {"fp8_ds_amax": do_amax}
+    seqused_q = None
+    if args.attn_mask_type == "padding":  # sbhd/bshd with per-sequence valid lengths (rows past them are padding)
+        seqused_q = args.cu_seqlens_q.diff().to(torch.int32)
+        extra["seqused_q"] = seqused_q
+        extra["seqused_k"] = args.cu_seqlens_kv.diff().to(torch.int32)
     dq, dk, dv = fai._flash_attn_bwd(
         _bshd(q8, layout), _bshd(k8, layout), _bshd(v8, layout), _bshd(out, layout), _bshd(do8, layout), lse,
         softmax_scale=sm, dout_bf16=_bshd(dout, layout), fp8_scales=scales, p_shift=P_SHIFT, **extra,
@@ -145,6 +155,10 @@ def _impl(args):
     if stats["fa4"] == 1:
         _note(f"FA4 single-pass FP8 backward active (layout {layout}, shape {tuple(shape4)}, "
               f"flash_attn from {os.path.dirname(fai.__file__)})")
+    if seqused_q is not None:  # FA4 leaves dq of padded query rows unwritten
+        bq, sq = dq.shape[:2]
+        pad = torch.arange(sq, device=dq.device)[None, :] >= seqused_q[:, None]
+        dq.masked_fill_(pad[:, :, None, None], 0)
     dq, dk, dv = [_bshd(t, layout) for t in (dq, dk, dv)]  # back to TE's layout (same storage order)
     return dq, dk, dv, None, None
 

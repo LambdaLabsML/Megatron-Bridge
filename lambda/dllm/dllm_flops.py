@@ -37,14 +37,17 @@ def shapes(cfg_path, layers=None):
     return s
 
 
-def flops_per_sample(s, tokens, attn_pairs, logit_frac=1.0, last_mlp_frac=1.0):
+def flops_per_sample(s, tokens, attn_pairs, logit_frac=1.0, last_mlp_frac=1.0, last_attn_frac=1.0):
     q = s["hd"] * s["heads"]
     kvp = s["hd"] * s["kv"]
     proj = s["h"] * (q + 2 * kvp) + q * s["h"]          # QKV + O
     mlp = 3 * s["h"] * s["ffn"]                          # SwiGLU: gate, up, down
     # + logits; last_mlp_frac: the last layer's MLP runs on that fraction of tokens (masked_last_layer)
-    linear_fwd = 2 * tokens * (s["L"] * proj + (s["L"] - 1 + last_mlp_frac) * mlp + logit_frac * s["h"] * s["V"])
-    attn_fwd = 2 * 2 * attn_pairs * q * s["L"]           # QK^T and AV
+    # last_attn_frac: the last layer's queries (QK^T, AV) and O-projection on that fraction (masked_last_attn);
+    # its QKV projection stays full (keys / values are needed at every position)
+    proj_all = (s["L"] - 1) * proj + s["h"] * (q + 2 * kvp) + last_attn_frac * q * s["h"]
+    linear_fwd = 2 * tokens * (proj_all + (s["L"] - 1 + last_mlp_frac) * mlp + logit_frac * s["h"] * s["V"])
+    attn_fwd = 2 * 2 * attn_pairs * q * (s["L"] - 1 + last_attn_frac)  # QK^T and AV
     return 3 * (linear_fwd + attn_fwd), 3 * linear_fwd, 3 * attn_fwd
 
 
@@ -93,12 +96,14 @@ def main():
     util_re = re.compile(r"GPU utilization: ([\d.]+)\s*MODEL_TFLOP/s/GPU")
     frac_re = re.compile(r"masked frac: ([\d.E+-]+)")
     rows, pending_tf, fracs = [], None, {}
-    masked_last = False
+    masked_last = masked_last_attn = False
     for line in open(a.log, errors="ignore"):
         if "masked_logits_only=True" in line:
             a.masked_logits = True  # the run says so itself, whatever the preset is called
         if "masked_last_layer=True" in line:
             masked_last = True
+        if "masked_last_attn=True" in line:
+            masked_last_attn = True
         u = util_re.search(line)
         if u:
             pending_tf = float(u.group(1)); continue
@@ -117,8 +122,10 @@ def main():
     ms = statistics.median(r[1] for r in steady)
     if a.masked_logits:
         frac = statistics.mean(fracs[r[0]] for r in steady if r[0] in fracs)
-        cor_m = flops_per_sample(s, proc, pairs, logit_frac=frac, last_mlp_frac=frac if masked_last else 1.0)[0]
-        print(f"masked-logits accounting{' + last-layer MLP on masked rows' if masked_last else ''}: mean masked frac "
+        cor_m = flops_per_sample(s, proc, pairs, logit_frac=frac, last_mlp_frac=frac if masked_last else 1.0,
+                                 last_attn_frac=frac if masked_last_attn else 1.0)[0]
+        print(f"masked-logits accounting{' + last-layer MLP on masked rows' if masked_last else ''}"
+              f"{' + last-layer attention queries / O-proj on masked rows' if masked_last_attn else ''}: mean masked frac "
               f"{frac:.4f} -> per sample {cor_m:.4e} ({cor_m / cor:.4f} x full-logit count)")
         ratio, cor = ratio * cor_m / cor, cor_m
     tf = statistics.median(r[2] for r in steady)

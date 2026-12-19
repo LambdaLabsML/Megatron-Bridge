@@ -128,7 +128,7 @@ class MDLMStep:
                                      labels=tokens, output_processor=_masked_logits_ce,
                                      output_processor_context=(sel, self.masked_logits_pad_ce))
             finally:
-                LAST_LAYER_SELECTION["sel"], LAST_LAYER_SELECTION["n"] = None, None
+                LAST_LAYER_SELECTION.update(sel=None, n=None, pre_gathered=False)
         else:
             per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None,
                                  labels=tokens)

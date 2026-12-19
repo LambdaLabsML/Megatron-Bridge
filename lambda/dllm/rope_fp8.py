@@ -159,11 +159,17 @@ def rope_quantize_qkv(mixed_qkv: torch.Tensor, freqs: torch.Tensor):
     return out, scale_inv
 
 
+# Set by last_layer_attn_masked.py around the last layer's attention: {"perm": long [S*B], "inv": long [S*B]}.
+# q's (s, b) rows are reordered so row r of the output is input row perm[r] (masked queries first in each sequence);
+# the backward maps dq back with inv. k and v are not reordered.
+QPERM = {"perm": None, "inv": None}
+
+
 class RopeQKVFP8(torch.autograd.Function):
     """mixed QKV (bf16) -> RoPE'd q, k, v as TE Float8Tensors sharing one current-scaling scale."""
 
     @staticmethod
-    def forward(ctx, mixed_qkv, freqs4d, H, D):
+    def forward(ctx, mixed_qkv, freqs4d, H, D, qperm=None, qinv=None):
         import transformer_engine_torch as tex
         from transformer_engine.pytorch.tensor.float8_tensor import (
             Float8CurrentScalingQuantizer,
@@ -176,11 +182,15 @@ class RopeQKVFP8(torch.autograd.Function):
         out, scale_inv = rope_quantize_qkv(x, freqs2d)
         quantizer = Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, mixed_qkv.device, columnwise=False)
         data = out.view(torch.uint8)
+        parts = [data[0], data[1], data[2]]
+        if qperm is not None:  # FP8 bytes reordered in place (q, k, v stay one buffer: TE's sbhd_sbhd_sbhd layout)
+            q2d = data[0].view(S * B, H * D)
+            q2d.copy_(q2d.index_select(0, qperm))
         q, k, v = (
             Float8Tensor(
                 shape=(S, B, H, D),
                 dtype=mixed_qkv.dtype,
-                data=data[i],
+                data=parts[i],
                 fp8_scale_inv=scale_inv,
                 fp8_dtype=tex.DType.kFloat8E4M3,
                 quantizer=quantizer,
@@ -191,6 +201,7 @@ class RopeQKVFP8(torch.autograd.Function):
         ctx.D = D
         ctx.hook_obj = CTX_HOOK() if CTX_HOOK is not None else None
         ctx.in_shape = mixed_qkv.shape
+        ctx.qinv = qinv
         return q, k, v
 
     @staticmethod
@@ -205,15 +216,18 @@ class RopeQKVFP8(torch.autograd.Function):
             if isinstance(g, QuantizedTensorStorage):
                 g = g.dequantize()
             grads.append(g.contiguous())
+        if ctx.qinv is not None:  # undo the q reordering (rows of padded queries carry zero dq)
+            dq0 = grads[0]
+            dq = grads[0] = dq0.view(dq0.shape[0] * dq0.shape[1], -1).index_select(0, ctx.qinv).view(dq0.shape)
         D = ctx.D
         if BWD_HOOK is not None:
             dqkv = BWD_HOOK(ctx.hook_obj, (dq, dk, dv), freqs4d, D, ctx.in_shape)  # rope_bwd_fp8 (preset rope_bwd_fp8)
             if dqkv is not None:
-                return dqkv, None, None, None
+                return dqkv, None, None, None, None, None
         dqkv = tex.fused_qkv_rope_backward(
             *grads, freqs4d, freqs4d, [D, D, D], QKVFormat["sbhd"], False, 1, 0
         )
-        return dqkv, None, None, None
+        return dqkv, None, None, None, None, None
 
 
 def _fp8_cs_attention_active() -> bool:
@@ -263,7 +277,9 @@ def install() -> None:
             print(f"[rope_fp8] Triton RoPE+FP8 path active (shape {tuple(mixed_qkv.shape)}, cfg {CFG})", flush=True)
         stats["fused"] += 1
         H = mixed_qkv[0, 0].numel() // (3 * D)
-        return RopeQKVFP8.apply(mixed_qkv, q_freqs, H, D)
+        if QPERM["perm"] is not None:
+            QPERM["used"] = True
+        return RopeQKVFP8.apply(mixed_qkv, q_freqs, H, D, QPERM["perm"], QPERM["inv"])
 
     mattn.apply_fused_qkv_rotary_pos_emb = rope
 

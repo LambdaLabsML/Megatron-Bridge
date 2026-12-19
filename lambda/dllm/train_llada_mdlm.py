@@ -194,6 +194,10 @@ _CS43 = {**_CS42, "embed_sparse_wgrad": True}
 # cs43 + the last layer's MLP, final norm and LM head on the masked rows only (llada-v1-last-layer-masked;
 # last_layer_masked.py + MDLMStep masked_last_layer): unmasked rows of the last layer's output are never read.
 _CS44 = {**_CS43, "masked_last_layer": True}
+# cs44 + the last layer's attention queries, O-projection and residual on the masked rows only
+# (llada-v1-last-layer-attn-masked; last_layer_attn_masked.py): q reordered per sequence (masked first), FP8 attention
+# with a query padding mask (cuDNN forward, FA4 backward with seqused_q), keys / values full.
+_CS45 = {**_CS44, "masked_last_attn": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -235,6 +239,7 @@ PRESETS = {
     "cs42_cs41_embed_ids_t": _CS42,
     "cs43_cs42_embed_sparse_wgrad": _CS43,
     "cs44_cs43_masked_last_layer": _CS44,
+    "cs45_cs44_masked_last_attn": _CS45,
 }
 
 
@@ -399,7 +404,11 @@ def main() -> None:
         import fc2_dswiglu_fp8  # lambda/dllm/fc2_dswiglu_fp8.py; needs fc1_swiglu's interleaved h
 
         fc2_dswiglu_fp8.install()
-    if preset.get("masked_last_layer"):
+    if preset.get("masked_last_attn"):
+        import last_layer_attn_masked  # lambda/dllm/last_layer_attn_masked.py; installs last_layer_masked too
+
+        last_layer_attn_masked.install()
+    elif preset.get("masked_last_layer"):
         import last_layer_masked  # lambda/dllm/last_layer_masked.py
 
         last_layer_masked.install()
@@ -426,7 +435,8 @@ def main() -> None:
     if get_rank_safe() == 0:
         print(f"preset={args.preset} tp={args.tp} mbs={args.mbs} set={preset['set']}"
               f" masked_logits_only={bool(preset.get('masked_logits'))}"
-              f" masked_last_layer={bool(preset.get('masked_last_layer'))}", flush=True)
+              f" masked_last_layer={bool(preset.get('masked_last_layer'))}"
+              f" masked_last_attn={bool(preset.get('masked_last_attn'))}", flush=True)
         cfg.print_yaml()
 
     pretrain(config=cfg, forward_step_func=MDLMStep(mask_token_id=args.mask_token_id,
