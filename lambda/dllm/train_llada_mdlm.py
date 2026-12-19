@@ -204,6 +204,10 @@ _CS46 = {**_CS44, "residual_fwd_add": True}
 # cs45 + cs46 (llada-v1-attn-masked-resid-add): the last layer's masked-row O-proj also adds the (gathered) residual
 # in its GEMM epilogue.
 _CS48 = {**_CS45, "residual_fwd_add": True}
+# cs48 without the per-bucket gradient NaN/Inf check (llada-v1-grad-nan-check; grad_nan_check.py): cs49 turns it off
+# (MCore's default), cs50 keeps it but defers the 198 per-step host syncs to one flag read before the optimizer update.
+_CS49 = {**_CS48, "grad_nan_check": "off", "set": {**_CS48["set"], "ddp.check_for_nan_in_grad": False}}
+_CS50 = {**_CS48, "grad_nan_check": "deferred"}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -248,6 +252,8 @@ PRESETS = {
     "cs45_cs44_masked_last_attn": _CS45,
     "cs46_cs44_residual_fwd_add": _CS46,
     "cs48_cs45_residual_fwd_add": _CS48,
+    "cs49_cs48_grad_nan_check_off": _CS49,
+    "cs50_cs48_grad_nan_check_deferred": _CS50,
 }
 
 
@@ -417,6 +423,10 @@ def main() -> None:
         # which wrap its forward_post_core_attn and pass it the gathered residual
 
         residual_fwd_add.install()
+    if preset.get("grad_nan_check") or os.environ.get("LLADA_INJECT_NAN_GRAD_ITER"):
+        import grad_nan_check  # lambda/dllm/grad_nan_check.py
+
+        grad_nan_check.install(preset.get("grad_nan_check"))  # None: injector only (Megatron check as configured)
     if preset.get("masked_last_attn"):
         import last_layer_attn_masked  # lambda/dllm/last_layer_attn_masked.py; installs last_layer_masked too
 
