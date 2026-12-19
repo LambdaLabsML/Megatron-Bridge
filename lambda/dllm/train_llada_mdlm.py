@@ -424,6 +424,10 @@ def main() -> None:
         # which wrap its forward_post_core_attn and pass it the gathered residual
 
         residual_fwd_add.install()
+    if os.environ.get("LLADA_STEP_PROBE"):
+        import step_probe  # lambda/dllm/step_probe.py (measurement only)
+
+        step_probe.install()
     if preset.get("grad_nan_check") or os.environ.get("LLADA_INJECT_NAN_GRAD_ITER"):
         import grad_nan_check  # lambda/dllm/grad_nan_check.py
 
