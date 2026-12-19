@@ -185,6 +185,12 @@ _CS39 = {**_CS37, "fc2_dswiglu": True}
 # cs39 + LM head: slice the padded per-token CE instead of the padded logits (llada-v1-lmhead-pad-ce; MDLMStep
 # masked_logits_pad_ce): drops a logits-sized zero-fill (~3 GB) from every micro-batch's backward.
 _CS41 = {**_CS39, "masked_logits_pad_ce": True}
+# cs41 + word embedding lookup on the transposed ids (llada-v1-embed-fast; embed_fast.install_ids_t): the [s, b, h]
+# output comes straight from the gather, so the layout copy (forward) and its backward copy go away.
+_CS42 = {**_CS41, "embed_ids_t": True}
+# cs42 + embedding wgrad added sparsely into main_grad at 24576 tokens per micro-batch (embed_fast.install_sparse_wgrad:
+# [MASK] as one row sum, other rows by atomic add) instead of a 1 GB dense gradient + full-table add.
+_CS43 = {**_CS42, "embed_sparse_wgrad": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -223,6 +229,8 @@ PRESETS = {
     "cs38_cs37_quack_256x256": _CS38,
     "cs39_cs37_fc2_dswiglu": _CS39,
     "cs41_cs39_lmhead_pad_ce": _CS41,
+    "cs42_cs41_embed_ids_t": _CS42,
+    "cs43_cs42_embed_sparse_wgrad": _CS43,
 }
 
 
@@ -387,6 +395,14 @@ def main() -> None:
         import fc2_dswiglu_fp8  # lambda/dllm/fc2_dswiglu_fp8.py; needs fc1_swiglu's interleaved h
 
         fc2_dswiglu_fp8.install()
+    if preset.get("embed_ids_t"):
+        import embed_fast  # lambda/dllm/embed_fast.py
+
+        embed_fast.install_ids_t()
+    if preset.get("embed_sparse_wgrad"):
+        import embed_fast
+
+        embed_fast.install_sparse_wgrad(args.mask_token_id)
     if preset.get("rope_bwd_fp8"):
         import rope_bwd_fp8  # lambda/dllm/rope_bwd_fp8.py; hooks rope_fp8's backward (after rope_fp8.install)
 
