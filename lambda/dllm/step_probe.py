@@ -2,9 +2,10 @@
 
 Prints, every iteration and on every rank:
   * masked tokens this rank processed in the step (sum over its micro-batches),
-  * compute ms: from the end of the previous optimizer step to the end of this rank's last backward,
-  * wait ms: time in DDP.finish_grad_sync after that, i.e. waiting for the reduce-scatters, which on the faster
-    ranks includes waiting for the slowest rank,
+  * compute ms: from the end of the previous optimizer step to the end of this rank's last backward kernel on the
+    compute stream (the overlapped reduce-scatters on the comm stream are not waited for),
+  * wait ms: from there to the end of DDP.finish_grad_sync (all streams), i.e. the reduce-scatter tail, which on the
+    faster ranks includes waiting for the slowest rank,
   * cudaMalloc calls (num_device_alloc delta) and reserved GB, to see whether the caching allocator still grows in
     steady state.
 """
@@ -36,7 +37,7 @@ def install() -> None:
 
     @functools.wraps(orig_finish)
     def finish_grad_sync(self, *a, **k):
-        torch.cuda.synchronize()
+        torch.cuda.current_stream().synchronize()  # compute stream only: the overlapped reduce-scatters may still run
         t1 = time.perf_counter()
         out = orig_finish(self, *a, **k)
         torch.cuda.synchronize()
