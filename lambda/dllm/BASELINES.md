@@ -643,6 +643,44 @@ positions gathered, ~7 ms less per micro-batch than cs43 in the profile.
 
 cs44 vs the adjacent cs43: +0.65% and +0.60% tok/s. Iteration-10 losses 11.8084-11.8087 (cs43 11.8076-11.8084).
 
+## llada-v1-last-layer-attn-masked (2026-12-19) - last layer's attention queries, O-proj and residual on masked rows only (cs45)
+
+cs44 leaves the last layer's attention on every position, but after cs44 only the masked rows of its output are
+read. Keys and values still come from every position, while queries, O-proj and the attention residual are only
+needed on the masked rows. `last_layer_attn_masked.py` hooks the last layer's `_forward_attention`:
+- The fused RoPE + FP8 QKV kernel (`rope_fp8.py`) reorders Q in place inside the shared FP8 QKV buffer, so each
+  sample's masked queries come first. The buffer stays one tensor, which TE needs for the sbhd layout.
+- Attention runs through TE DPA with `attn_mask_type="padding"`: `cu_seqlens_q` holds each sample's masked count
+  and `cu_seqlens_kv` the full length. There is no mask tensor and no extra host sync.
+- The FA4 FP8 backward (`fa4_fp8_bwd.py`) now takes the padding case through `seqused_q/k`, and zeroes dQ for the
+  unused query rows.
+- O rows are gathered back to the cs44 masked-row order, so O-proj, the residual add and cs44's masked MLP / LM
+  head run on the masked rows only.
+
+Unmasked queries in the last layer had zero gradient before and after, so this computes the same loss and
+gradients. It only skips work whose results were thrown away; every weight is still used and updated.
+`dllm_flops.py` counts the last layer's attention and O-proj at the masked fraction (`masked_last_attn=True`),
+so TF/GPU drops slightly while tokens/s rises.
+
+Checks:
+- Unit test (job 44140): the masked path matches the full-attention path against a BF16 reference: O error
+  1.03e-1 and dQKV error 1.25e-1 (FP8) for both. Masked vs full: O 2.2e-3, dQKV 5.8e-3. Attention takes 0.70x
+  the time.
+- 1-GPU 4-layer smoke (job 44141): iteration-1 loss 12.28994 (cs44 12.29007); iteration-1 grad norm 4.743
+  (cs44 4.740).
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (performed FLOPs) |
+|---|---|---|---|---|
+| cs44 | 44142 | 30.72 | 34,397 | 1922.1 |
+| **cs45 = cs44 + masked-row last-layer attention** | 44143 | **30.61** | **34,523 (+0.37%)** | 1920.5 |
+| cs44 | 44144 | 30.72 | 34,400 | 1922.2 |
+| cs45 | 44145 | 30.55 | 34,595 (+0.57%) | 1924.5 |
+
+cs45 vs the adjacent cs44: +0.37% and +0.57% tok/s (mean +0.47%). Iteration-10 losses 11.8080-11.8083 (cs44
+11.8078-11.8086).
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -670,7 +708,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs37 + fc1 GEMM with SwiGLU + FP8 cast epilogue (and cs35 LM head current scaling) | 44030 | 516 | 31.29 | 33,768 | 2.35x | 1902.1 (masked-logit count) |
 | cs39 + fc2 dgrad GEMM with dSwiGLU + FP8 cast epilogue | 44099 | 516 | 30.95 | 34,145 | 2.38x | 1923.3 (masked-logit count) |
 | cs43 + CE-side LM-head padding, embedding without layout copy / dense wgrad | 44110 | 516 | 30.84 | 34,261 | 2.39x | 1929.9 (masked-logit count) |
-| **cs44 + last layer's MLP / final norm / LM head on masked rows only** | 44108 | 516 | 30.65 | **34,478** | **2.40x** | 1926.6 (performed FLOPs) |
+| cs44 + last layer's MLP / final norm / LM head on masked rows only | 44108 | 516 | 30.65 | 34,478 | 2.40x | 1926.6 (performed FLOPs) |
+| **cs45 + last layer's attention queries / O-proj / residual on masked rows only** | 44145 | 516 | 30.55 | **34,595** | **2.41x** | 1924.5 (performed FLOPs) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
