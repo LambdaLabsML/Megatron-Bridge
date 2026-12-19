@@ -198,6 +198,12 @@ _CS44 = {**_CS43, "masked_last_layer": True}
 # (llada-v1-last-layer-attn-masked; last_layer_attn_masked.py): q reordered per sequence (masked first), FP8 attention
 # with a query padding mask (cuDNN forward, FA4 backward with seqused_q), keys / values full.
 _CS45 = {**_CS44, "masked_last_attn": True}
+# cs44 + the residual add folded into the o_proj / fc2 forward GEMM epilogues (llada-v1-residual-fwd-add;
+# residual_fwd_add.py, quack gemm_add): no separate bias-dropout-add kernel per sublayer.
+_CS46 = {**_CS44, "residual_fwd_add": True}
+# cs45 + cs46 (llada-v1-attn-masked-resid-add): the last layer's masked-row O-proj also adds the (gathered) residual
+# in its GEMM epilogue.
+_CS48 = {**_CS45, "residual_fwd_add": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -240,6 +246,8 @@ PRESETS = {
     "cs43_cs42_embed_sparse_wgrad": _CS43,
     "cs44_cs43_masked_last_layer": _CS44,
     "cs45_cs44_masked_last_attn": _CS45,
+    "cs46_cs44_residual_fwd_add": _CS46,
+    "cs48_cs45_residual_fwd_add": _CS48,
 }
 
 
@@ -404,6 +412,11 @@ def main() -> None:
         import fc2_dswiglu_fp8  # lambda/dllm/fc2_dswiglu_fp8.py; needs fc1_swiglu's interleaved h
 
         fc2_dswiglu_fp8.install()
+    if preset.get("residual_fwd_add"):
+        import residual_fwd_add  # lambda/dllm/residual_fwd_add.py; before the masked-row hooks,
+        # which wrap its forward_post_core_attn and pass it the gathered residual
+
+        residual_fwd_add.install()
     if preset.get("masked_last_attn"):
         import last_layer_attn_masked  # lambda/dllm/last_layer_attn_masked.py; installs last_layer_masked too
 

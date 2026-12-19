@@ -14,7 +14,8 @@ layer this:
      full): cuDNN forward, FA4 single-pass FP8 backward with seqused_q (fa4_fp8_bwd.py),
   3. gathers the valid attention-output rows in the (s, b) order cs44 already uses for the masked rows (zero rows
      padded to a multiple of 16 for the FP8 GEMM), runs linear_proj on them, and adds the residual gathered the
-     same way. The MLP hook (last_layer_masked.py) then sees pre-gathered rows and skips its own gather.
+     same way (with residual_fwd_add, cs48, the gathered residual goes into the O-proj GEMM epilogue instead). The
+     MLP hook (last_layer_masked.py) then sees pre-gathered rows and skips its own gather.
 
 Same computation for every row the loss reads; the dropped rows' results were discarded before.
 """
@@ -23,6 +24,15 @@ import torch
 
 stats = {"gathered": 0}
 _state = {"active": False}
+
+
+def _gather_pad(t, idx):
+    """[S, B, ...] -> [n + pad, 1, H]: rows idx of the (s, b)-flattened tensor, zero rows to a multiple of 16."""
+    S, B = _state["S"], _state["B"]
+    x = t.reshape(S * B, -1).index_select(0, idx)
+    if _state["pad"]:
+        x = torch.cat([x, x.new_zeros(_state["pad"], x.shape[1])])
+    return x.unsqueeze(1)
 
 
 def install() -> None:
@@ -96,17 +106,16 @@ def install() -> None:
         if not _state["active"]:
             return orig_post(self, core_attn_out)
         S, B = _state["S"], _state["B"]
-        x = core_attn_out.reshape(S * B, -1).index_select(0, _state["o_idx"])
-        if _state["pad"]:
-            x = torch.cat([x, x.new_zeros(_state["pad"], x.shape[1])])
-        return orig_post(self, x.unsqueeze(1))
+        x = _gather_pad(core_attn_out, _state["o_idx"])
+        resid = self.__dict__.get("_llada_resid")  # stashed by residual_fwd_add (cs48): gather it the same way
+        if resid is not None and resid.shape[:2] == (S, B):
+            self.__dict__["_llada_resid"] = _gather_pad(resid, _state["flat_sel"])
+        return orig_post(self, x)
 
     def attention_bda_and_cross_attention(self, attention_output_with_bias, residual, *args, **kwargs):
-        if _state["active"] and residual.shape[:2] == (_state["S"], _state["B"]):
-            r = residual.reshape(_state["S"] * _state["B"], -1).index_select(0, _state["flat_sel"])
-            if _state["pad"]:
-                r = torch.cat([r, r.new_zeros(_state["pad"], r.shape[1])])
-            residual = r.unsqueeze(1)
+        if (_state["active"] and residual.shape[:2] == (_state["S"], _state["B"])
+                and not getattr(attention_output_with_bias[0], "_llada_resid_added", False)):
+            residual = _gather_pad(residual, _state["flat_sel"])
         return orig_bda(self, attention_output_with_bias, residual, *args, **kwargs)
 
     TransformerLayer._forward_attention = _forward_attention
