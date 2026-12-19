@@ -168,6 +168,16 @@ _CS33 = {**_CS23, "rope_bwd_fp8": True}
 # The head's GEMMs run under a nested Float8CurrentScaling autocast (_lm_head_current_scaling); everything else as cs33.
 _CS35 = {**_CS33, "lm_head_cs": True, "env": {**_CS33["env"], "LLADA_LM_HEAD_RECIPE": "current"}}
 
+# cs35 + fc1 GEMM with the SwiGLU + FP8 cast in its epilogue (llada-v1-fc1-swiglu; fc1_swiglu_fp8.py +
+# fc1_swiglu_quack.py): quack CuTe-DSL FP8 GEMM (cuBLAS-speed mainloop) whose epilogue writes h (bf16, gate/up
+# interleaved), y = silu(gate) * up as FP8 with fc2's delayed scale, and amax(|y|), so the bf16 fc1 output is not
+# re-read by a separate SwiGLU kernel. TE op-fuser forward fusion; the dSwiGLU backward reads the interleaved h
+# (swiglu_fp8.dswiglu_interleaved) and writes the usual [gate | up] gradient.
+_CS37 = {**_CS35, "fc1_swiglu": True}
+# cs37 with quack's fc1 config pinned to 256x256 tiles, cluster 2x1 (2-CTA MMA), static persistent
+# (sweep_fc1_quack.py job 44016: fastest of 35 configs, ~0.82x of cuBLAS + SwiGLU in a noisy run)
+_CS38 = {**_CS37, "env": {**_CS37.get("env", {}), "LLADA_FC1_QUACK_CFG": "256,256,2,1,0"}}
+
 PRESETS = {
     "p0_baseline": _P0,
     "p1_tp1": _P1,
@@ -201,6 +211,8 @@ PRESETS = {
     "cs3_fp8cs_all_layers_fp8_params": _CS3,
     "cs33_cs23_rope_bwd_fp8": _CS33,
     "cs35_cs33_lm_head_cs": _CS35,
+    "cs37_cs35_fc1_swiglu": _CS37,
+    "cs38_cs37_quack_256x256": _CS38,
 }
 
 
@@ -357,6 +369,10 @@ def main() -> None:
         import swiglu_fp8  # lambda/dllm/swiglu_fp8.py
 
         swiglu_fp8.install()
+    if preset.get("fc1_swiglu"):
+        import fc1_swiglu_fp8  # lambda/dllm/fc1_swiglu_fp8.py
+
+        fc1_swiglu_fp8.install()
     if preset.get("rope_bwd_fp8"):
         import rope_bwd_fp8  # lambda/dllm/rope_bwd_fp8.py; hooks rope_fp8's backward (after rope_fp8.install)
 
