@@ -194,6 +194,9 @@ _CS43 = {**_CS42, "embed_sparse_wgrad": True}
 # cs43 + the last layer's MLP, final norm and LM head on the masked rows only (llada-v1-last-layer-masked;
 # last_layer_masked.py + MDLMStep masked_last_layer): unmasked rows of the last layer's output are never read.
 _CS44 = {**_CS43, "masked_last_layer": True}
+# cs44 + the residual add folded into the o_proj / fc2 forward GEMM epilogues (llada-v1-residual-fwd-add;
+# residual_fwd_add.py, quack gemm_add): no separate bias-dropout-add kernel per sublayer.
+_CS46 = {**_CS44, "residual_fwd_add": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -235,6 +238,7 @@ PRESETS = {
     "cs42_cs41_embed_ids_t": _CS42,
     "cs43_cs42_embed_sparse_wgrad": _CS43,
     "cs44_cs43_masked_last_layer": _CS44,
+    "cs46_cs44_residual_fwd_add": _CS46,
 }
 
 
@@ -403,6 +407,10 @@ def main() -> None:
         import last_layer_masked  # lambda/dllm/last_layer_masked.py
 
         last_layer_masked.install()
+    if preset.get("residual_fwd_add"):
+        import residual_fwd_add  # lambda/dllm/residual_fwd_add.py
+
+        residual_fwd_add.install()
     if preset.get("embed_ids_t"):
         import embed_fast  # lambda/dllm/embed_fast.py
 
