@@ -506,6 +506,38 @@ No speed cost (within noise). Iteration-10 losses 11.806-11.808 for both.
 Not adopted (local, cs36): delayed scaling for the attention QKV cast fused into the RoPE forward. 13% of calls
 saturate (max amax/scale-source ratio 1.19) for ~0.1% speed.
 
+## llada-v1-fc1-swiglu (2026-12-19) - fc1 GEMM with SwiGLU + FP8 cast in its epilogue (cs37)
+
+cs35 runs fc1 as a cuBLAS FP8 GEMM writing bf16 h [M, 2F], then a Triton kernel re-reads h for
+y = silu(gate) * up and its FP8 cast. `fc1_swiglu_quack.py` does both in one quack (CuTe-DSL, SM100) GEMM: the
+epilogue writes h (bf16, needed by the backward), y as FP8 with fc2's delayed scale, and per-row amax partials.
+quack pairs gate/up in adjacent accumulator columns, so h is stored interleaved (gate_j, up_j); the dSwiGLU backward
+(`swiglu_fp8.dswiglu_interleaved`) reads it as 32-bit (gate, up) words and writes the usual [gate | up] FP8
+gradient, so fc1's backward and the weight layout are unchanged. TE op-fuser forward fusion
+(`fc1_swiglu_fp8.py`). A Triton version of the fused GEMM was 1.3x slower than cuBLAS on the plain GEMM and was
+dropped; quack's plain FP8 GEMM matches cuBLAS (1,576 vs 1,573 us, bitwise equal).
+
+Checks (1 B200): h bitwise equal to cuBLAS; 97.8% of FP8 y bytes equal to cuBLAS + `swiglu_fwd`, the rest one code
+apart (SwiGLU from the fp32 accumulator instead of bf16-rounded h); dequantized y error vs fp32 2.66e-2 (cs35
+2.64e-2); saturation clean (no NaN). Interleaved dSwiGLU: bytes and amax equal to `dswiglu`, 380 vs 382 us. TE
+op-fuser MLP (job 44018): dx, dW1, dgamma bitwise equal to unfused; y and dW2 differ by 1.4e-2 relative (FP8 y one
+code apart / slightly different amax; fused-vs-fused 0.97e-2). Training profile (1 GPU, 4 layers): fc1 + SwiGLU
+forward ~1,790 -> ~1,600 us per layer per micro-batch.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating order:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) |
+|---|---|---|---|---|
+| cs35 | 44026 | 31.58 | 33,464 | 1885.0 |
+| cs37 = cs35 + fused fc1/SwiGLU (quack default config) | 44027 | 31.44 | 33,617 | 1893.6 |
+| cs38 = cs37 with 256x256 tiles, cluster 2x1 | 44028 | 31.50 | 33,548 | 1889.7 |
+| cs35 | 44029 | 31.49 | 33,563 | 1890.6 |
+| **cs37** | 44030 | **31.29** | **33,768 (+0.6%)** | **1902.1** |
+| cs38 | 44031 | 31.38 | 33,681 | 1897.2 |
+
+cs37 vs the adjacent cs35: -0.44% and -0.64% step time (mean +0.5% tok/s). cs38 is between the two in both
+rounds. Iteration-10 losses 11.8076-11.8084 for all three.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -529,7 +561,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs21 + delayed scaling for linears (amax history 16) | 43500 | 516 | 32.35 | 32,662 | 2.27x | 1839.6 (masked-logit count) |
 | cs22 + Triton SwiGLU/dSwiGLU + FP8 cast | 43511 | 516 | 32.23 | 32,785 | 2.28x | 1846.8 (masked-logit count) |
 | cs23 + amax(dS) on every 8th attention backward | 43521 | 516 | 32.02 | 33,002 | 2.30x | 1858.9 (masked-logit count) |
-| **cs33 + fused RoPE backward + dQKV FP8 cast** | 43862 | 516 | 31.45 | **33,599** | **2.34x** | 1892.6 (masked-logit count) |
+| cs33 + fused RoPE backward + dQKV FP8 cast | 43862 | 516 | 31.45 | 33,599 | 2.34x | 1892.6 (masked-logit count) |
+| **cs37 + fc1 GEMM with SwiGLU + FP8 cast epilogue (and cs35 LM head current scaling)** | 44030 | 516 | 31.29 | **33,768** | **2.35x** | 1902.1 (masked-logit count) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
