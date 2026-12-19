@@ -738,6 +738,36 @@ cs48 vs the adjacent cs45: +0.45% and +0.44% tok/s, the sum of cs45's and cs46's
 That is the same 0.07% shift cs46 showed against cs44, from the one-rounding epilogue add. It does not grow:
 cs48 is higher than cs45 at iterations 8-9.
 
+## llada-v1-grad-nan-check (2026-12-19) - gradient NaN/Inf check without per-bucket host syncs (cs50; cs49 reference)
+
+Megatron's `ddp.check_for_nan_in_grad`, which the `ar_to_dlm` recipe turns on and MCore and Bridge's perf
+recipes leave off, runs on the last micro-batch of every step. Before each of the ~99 gradient buckets is
+reduce-scattered, it computes the bucket's local L2 norm and asks two questions, NaN? and Inf?, each a host sync
+(198 per step), while the backward is still being launched. On a hit it raises on the rank that produced the bad
+gradient, before the gradient is communicated or any weight changes.
+
+- cs49 turns the check off. This is the speed reference only. In the NaN-injection test (job 44162) the NaN went
+  through the reduce-scatter (grad norm: nan), Adam wrote NaN into the weights, and the job only died one step
+  later on the loss check. That error has no rank or bucket attribution, and a checkpoint saved in between would
+  contain NaN weights.
+- cs50 (`grad_nan_check.py`) keeps the same per-bucket NaN/Inf test, OR-ed into a GPU flag instead of synced. It
+  reads the flag once, before the optimizer applies the update. Injection test 44163: it stops on the bad step and
+  reports the rank and bucket ("no weight was updated"), the same outcome as Megatron's check (44175). The only
+  difference: the bad gradient has already passed through the reduce-scatter when the job stops. The rerun / SDC
+  and large-grad modes keep Megatron's implementation.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, same session:
+
+| run | jobs | step s | data tok/s/GPU | TF/GPU |
+|---|---|---|---|---|
+| cs48 | 44176, 44178 | 30.40 / 30.42 | 34,764 / 34,737 | 1933.9 / 1932.4 |
+| **cs50 = cs48 + deferred check** | 44165, 44168, 44177 | **30.35-30.41** | **34,824 / 34,754 / 34,793** | **1933.4-1937.3** |
+| cs49 = cs48, check off | 44166, 44169 | 30.36 / 30.36 | 34,805 / 34,803 | 1936.2 / 1936.1 |
+
+cs50 vs cs48: +0.12% (mean 34,790 vs 34,751), which matches the ~21 ms per step the profile attributed to the
+syncs. cs50 matches cs49 within noise, so deferring the check costs nothing. Iteration-10 losses 11.7987-11.8002
+for all three.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -768,7 +798,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs44 + last layer's MLP / final norm / LM head on masked rows only | 44108 | 516 | 30.65 | 34,478 | 2.40x | 1926.6 (performed FLOPs) |
 | cs45 + last layer's attention queries / O-proj / residual on masked rows only | 44145 | 516 | 30.55 | 34,595 | 2.41x | 1924.5 (performed FLOPs) |
 | cs46 + residual add folded into the O-proj / fc2 forward GEMMs (on cs44, not cs45) | 44137 | 516 | 30.64 | 34,492 | 2.40x | 1927.4 (performed FLOPs) |
-| **cs48 = cs45 + cs46 (all optimizations stacked)** | 44153 | 516 | 30.45 | **34,701** | **2.42x** | 1930.4 (performed FLOPs) |
+| cs48 = cs45 + cs46 | 44153 | 516 | 30.45 | 34,701 | 2.42x | 1930.4 (performed FLOPs) |
+| **cs50 = cs48 + gradient NaN/Inf check without host syncs (all optimizations stacked)** | 44165 | 516 | 30.35 | **34,824** | **2.43x** | 1937.3 (performed FLOPs) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
