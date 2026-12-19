@@ -612,6 +612,37 @@ separate from noise on their own and were measured as part of cs43):
 
 cs43 vs the adjacent cs39: +0.38% and +0.50% tok/s. Iteration-10 losses 11.8076-11.8084 for both.
 
+## llada-v1-last-layer-masked (2026-12-19) - last layer's MLP, final norm and LM head on masked rows only (cs44)
+
+The MDLM loss reads the final hidden states only at masked positions (cs13), and nothing else reads the last
+layer's output, so from the last layer's MLP on the unmasked rows (~50%) are dead work. `last_layer_masked.py`
+hooks the last TransformerLayer's `_forward_mlp`: it gathers the masked rows of the post-attention hidden states
+(zero-padded to a multiple of 16 for the FP8 GEMMs), runs the MLP + residual, final norm and LM head on them, and
+the CE reads them without another gather. The last layer's attention still runs on every position. Gradients of
+unmasked rows into the last layer's MLP are zero before and after, so the loss and every gradient are the same
+computation; the run only skips FLOPs whose results were discarded. This is not model sparsity: every weight
+is used and updated as before.
+
+Unlike cs15 (above, not adopted) it leaves attention alone, so there are no per-sample attention calls or extra
+K/V quantization, and the one host sync per micro-batch (the boolean gather) is the one the masked-logits path
+already had, moved earlier.
+
+`dllm_flops.py` counts the last layer's MLP at the masked fraction when the log says `masked_last_layer=True`
+(performed FLOPs only), so cs44's TF/GPU is slightly below cs43's while its tokens/s is higher; tokens/s is the
+comparable number here. 1-GPU 4-layer smoke (job 44105): iteration-1 loss 12.29007 vs 12.29010, 12,096 of 24,576
+positions gathered, ~7 ms less per micro-batch than cs43 in the profile.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating with the cs39 / cs43 runs above:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (performed FLOPs) |
+|---|---|---|---|---|
+| cs43 | 44107 | 30.85 | 34,253 | 1929.4 |
+| **cs44 = cs43 + masked-row last-layer MLP** | 44108 | **30.65** | **34,478 (+0.7%)** | 1926.6 |
+| cs43 | 44110 | 30.84 | 34,261 | 1929.9 |
+| cs44 | 44111 | 30.66 | 34,467 | 1926.0 |
+
+cs44 vs the adjacent cs43: +0.65% and +0.60% tok/s. Iteration-10 losses 11.8084-11.8087 (cs43 11.8076-11.8084).
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -638,7 +669,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs33 + fused RoPE backward + dQKV FP8 cast | 43862 | 516 | 31.45 | 33,599 | 2.34x | 1892.6 (masked-logit count) |
 | cs37 + fc1 GEMM with SwiGLU + FP8 cast epilogue (and cs35 LM head current scaling) | 44030 | 516 | 31.29 | 33,768 | 2.35x | 1902.1 (masked-logit count) |
 | cs39 + fc2 dgrad GEMM with dSwiGLU + FP8 cast epilogue | 44099 | 516 | 30.95 | 34,145 | 2.38x | 1923.3 (masked-logit count) |
-| **cs43 + CE-side LM-head padding, embedding without layout copy / dense wgrad** | 44110 | 516 | 30.84 | **34,261** | **2.39x** | 1929.9 (masked-logit count) |
+| cs43 + CE-side LM-head padding, embedding without layout copy / dense wgrad | 44110 | 516 | 30.84 | 34,261 | 2.39x | 1929.9 (masked-logit count) |
+| **cs44 + last layer's MLP / final norm / LM head on masked rows only** | 44108 | 516 | 30.65 | **34,478** | **2.40x** | 1926.6 (performed FLOPs) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
