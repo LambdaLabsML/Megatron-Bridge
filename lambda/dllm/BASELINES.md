@@ -538,6 +538,43 @@ forward ~1,790 -> ~1,600 us per layer per micro-batch.
 cs37 vs the adjacent cs35: -0.44% and -0.64% step time (mean +0.5% tok/s). cs38 is between the two in both
 rounds. Iteration-10 losses 11.8076-11.8084 for all three.
 
+## llada-v1-fc2-dswiglu (2026-12-19) - fc2 dgrad GEMM with dSwiGLU + FP8 cast in its epilogue (cs39)
+
+The backward counterpart of cs37. cs37's backward runs fc2's dgrad as a cuBLAS FP8 GEMM writing bf16 dy [M, F],
+then a Triton kernel re-reads dy and the saved h for dSwiGLU and the E5M2 cast of the [gate | up] gradient.
+`fc2_dswiglu_quack.py` does both in one quack GEMM: the epilogue takes the fp32 accumulator (dO_fp8 x W2_fp8), reads
+the interleaved h as 32-bit (gate, up) words, and writes dgate / dup as FP8 with fc1's delayed grad scale plus
+per-row amax partials, so dy is never stored. quack's SM100 GEMM refuses mixed FP8 inputs (E5M2 grad x E4M3
+weight); `quack_mixed_fp8.py` relaxes that check to equal element widths at import time (the MMA supports the mix).
+TE op-fuser backward fusion of SwiGLU + fc2 BasicLinear (`fc2_dswiglu_fp8.py`); fc2's wgrad is unchanged
+(`BasicLinear.backward_compute`), and anything that does not match (no FP8, TP, other quantizers) falls back to the
+basic ops.
+
+Checks (1 B200, job 44090): mixed E5M2 x E4M3 works for W2 in either layout; 99.19% of the FP8 gradient bytes equal
+to cuBLAS + `dswiglu`, the rest one code apart (dSwiGLU from the fp32 accumulator instead of bf16-rounded dy);
+dequantized error vs fp32 5.273e-2 (stock 5.276e-2); saturation clean. Kernel time 934 us vs 1,448 us for cuBLAS
+dgrad + `dswiglu` (cuBLAS dgrad alone 948 us). TE op-fuser MLP (job 44095): fused path taken, no fallbacks; outputs
+within 1.4-1.6% relative of unfused (cs37 alone 1.39e-2); MLP forward + backward 8,493 vs 9,019 us (cs37) and
+9,085 us (unfused).
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating order:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (masked-logit count) |
+|---|---|---|---|---|
+| cs37 | 44096 | 31.37 | 33,691 | 1897.8 |
+| cs39 = cs37 + fused fc2 dgrad/dSwiGLU | 44097 | 30.98 | 34,108 | 1921.3 |
+| cs37 | 44098 | 31.35 | 33,714 | 1899.0 |
+| **cs39** | 44099 | **30.95** | **34,145 (+1.3%)** | **1923.3** |
+
+cs39 vs the adjacent cs37: +1.24% and +1.28% tok/s. Iteration-10 losses 11.8070-11.8084 for both (cs37 repeats
+differ by 6e-4 among themselves).
+
+Not adopted (test-only, `LLADA_FC1_EXACT=1` / `LLADA_FC2_DSWIGLU_EXACT=1`): "exact" epilogues that round the
+accumulator to bf16 and use Triton's PTX for silu / sigmoid, so the FP8 outputs are bitwise equal to the unfused
+path (job 44095: y, dx, dW1, dW2, dgamma bitwise equal). The rounding needs inline PTX, which disables quack's
+epilogue vectorizer: the backward kernel takes 3,190 us (2.2x the unfused path), MLP forward + backward 10,281 us.
+The one-code differences of the fast epilogues are within FP8 noise, so they are kept.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -562,7 +599,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs22 + Triton SwiGLU/dSwiGLU + FP8 cast | 43511 | 516 | 32.23 | 32,785 | 2.28x | 1846.8 (masked-logit count) |
 | cs23 + amax(dS) on every 8th attention backward | 43521 | 516 | 32.02 | 33,002 | 2.30x | 1858.9 (masked-logit count) |
 | cs33 + fused RoPE backward + dQKV FP8 cast | 43862 | 516 | 31.45 | 33,599 | 2.34x | 1892.6 (masked-logit count) |
-| **cs37 + fc1 GEMM with SwiGLU + FP8 cast epilogue (and cs35 LM head current scaling)** | 44030 | 516 | 31.29 | **33,768** | **2.35x** | 1902.1 (masked-logit count) |
+| cs37 + fc1 GEMM with SwiGLU + FP8 cast epilogue (and cs35 LM head current scaling) | 44030 | 516 | 31.29 | 33,768 | 2.35x | 1902.1 (masked-logit count) |
+| **cs39 + fc2 dgrad GEMM with dSwiGLU + FP8 cast epilogue** | 44099 | 516 | 30.95 | **34,145** | **2.38x** | 1923.3 (masked-logit count) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
