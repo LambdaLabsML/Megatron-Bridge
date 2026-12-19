@@ -35,6 +35,13 @@ masked_logits_pad_ce=True (with masked_logits_only) keeps the zero rows that pad
 through the cross entropy and slices the [n + pad] per-token CE instead of the [n + pad, vocab] logits: the logits
 slice's backward zero-fills a full logits-sized gradient (~3 GB, ~0.5 ms per micro-batch at MBS 3 x 8192). The pad
 rows' CE gets zero gradient, so their logits gradient is zero either way.
+
+masked_last_layer=True (with masked_logits_only and masked_logits_pad_ce) publishes the masked selection in
+LAST_LAYER_SELECTION for the duration of the model call. A hook on the last transformer layer (lambda/dllm/
+last_layer_masked.py) gathers the masked rows (padded with zero rows to a multiple of 16) before that layer's MLP,
+so the MLP, the final norm and the LM head run on the masked rows only: nothing reads the last layer's output at
+unmasked positions. It records the count in LAST_LAYER_SELECTION["n"], and the output processor then takes the
+already-gathered rows as they come.
 """
 
 import logging
@@ -55,16 +62,22 @@ from megatron.bridge.utils.common_utils import print_rank_0
 
 logger = logging.getLogger(__name__)
 
+# Set by MDLMStep(masked_last_layer=True) during the model call: {"sel": bool [s, b], "n": rows gathered or None}.
+LAST_LAYER_SELECTION = {"sel": None, "n": None}
+
 
 class MDLMStep:
     """Forward step for masked-diffusion (MDLM / LLaDA) training."""
 
     def __init__(self, mask_token_id: int = 126336, eps: float = 1e-3, seed: int = 1234,
                  check_bidirectional: bool = True, masked_logits_only: bool = False,
-                 masked_logits_pad_ce: bool = False):
+                 masked_logits_pad_ce: bool = False, masked_last_layer: bool = False):
         self.mask_token_id = mask_token_id
         self.masked_logits_only = masked_logits_only
         self.masked_logits_pad_ce = masked_logits_pad_ce
+        self.masked_last_layer = masked_last_layer
+        assert not masked_last_layer or (masked_logits_only and masked_logits_pad_ce), (
+            "masked_last_layer needs masked_logits_only and masked_logits_pad_ce")
         self.eps = eps
         self.seed = seed
         self.check_bidirectional = check_bidirectional
@@ -108,8 +121,14 @@ class MDLMStep:
         if self.masked_logits_only:
             # [b, s] -> [s, b]: the decoder's hidden states are sequence-major
             sel = masked_indices.transpose(0, 1).contiguous()
-            per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None,
-                                 labels=tokens, output_processor=_masked_logits_ce, output_processor_context=(sel, self.masked_logits_pad_ce))
+            if self.masked_last_layer:
+                LAST_LAYER_SELECTION["sel"], LAST_LAYER_SELECTION["n"] = sel, None
+            try:
+                per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None,
+                                     labels=tokens, output_processor=_masked_logits_ce,
+                                     output_processor_context=(sel, self.masked_logits_pad_ce))
+            finally:
+                LAST_LAYER_SELECTION["sel"], LAST_LAYER_SELECTION["n"] = None, None
         else:
             per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None,
                                  labels=tokens)
@@ -146,11 +165,17 @@ def _masked_logits_ce(*, hidden_states, output_layer, output_weight, labels, con
     """GPTModel output_processor: logits + CE at masked positions only; returns per-token CE [b, s]."""
     sel, pad_ce = context  # bool [s, b]; slice the CE (not the logits) when padding
     assert not getattr(output_layer, "sequence_parallel", False), "masked_logits_only needs the full sequence (no SP)"
-    h = hidden_states[sel]  # [s, b, h] -> [n, h]
-    n = h.shape[0]
-    pad = -n % 16  # FP8 GEMMs (TE LM head) need the row count divisible by 16; zero rows, sliced off below
-    if pad:
-        h = torch.cat([h, h.new_zeros(pad, h.shape[1])])
+    if LAST_LAYER_SELECTION["n"] is not None:  # the last layer already gathered (and padded) the masked rows
+        n = LAST_LAYER_SELECTION["n"]
+        h = hidden_states.reshape(-1, hidden_states.shape[-1])  # [n + pad, 1, h] -> [n + pad, h]
+        pad = h.shape[0] - n
+        assert pad_ce and 0 <= pad < 16, (h.shape, n)
+    else:
+        h = hidden_states[sel]  # [s, b, h] -> [n, h]
+        n = h.shape[0]
+        pad = -n % 16  # FP8 GEMMs (TE LM head) need the row count divisible by 16; zero rows, sliced off below
+        if pad:
+            h = torch.cat([h, h.new_zeros(pad, h.shape[1])])
     logits, _ = output_layer(h.unsqueeze(1), weight=output_weight, runtime_gather_output=runtime_gather_output)
     lab = labels.transpose(0, 1)[sel]  # [n]
     if pad and pad_ce:

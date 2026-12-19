@@ -191,6 +191,9 @@ _CS42 = {**_CS41, "embed_ids_t": True}
 # cs42 + embedding wgrad added sparsely into main_grad at 24576 tokens per micro-batch (embed_fast.install_sparse_wgrad:
 # [MASK] as one row sum, other rows by atomic add) instead of a 1 GB dense gradient + full-table add.
 _CS43 = {**_CS42, "embed_sparse_wgrad": True}
+# cs43 + the last layer's MLP, final norm and LM head on the masked rows only (llada-v1-last-layer-masked;
+# last_layer_masked.py + MDLMStep masked_last_layer): unmasked rows of the last layer's output are never read.
+_CS44 = {**_CS43, "masked_last_layer": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -231,6 +234,7 @@ PRESETS = {
     "cs41_cs39_lmhead_pad_ce": _CS41,
     "cs42_cs41_embed_ids_t": _CS42,
     "cs43_cs42_embed_sparse_wgrad": _CS43,
+    "cs44_cs43_masked_last_layer": _CS44,
 }
 
 
@@ -395,6 +399,10 @@ def main() -> None:
         import fc2_dswiglu_fp8  # lambda/dllm/fc2_dswiglu_fp8.py; needs fc1_swiglu's interleaved h
 
         fc2_dswiglu_fp8.install()
+    if preset.get("masked_last_layer"):
+        import last_layer_masked  # lambda/dllm/last_layer_masked.py
+
+        last_layer_masked.install()
     if preset.get("embed_ids_t"):
         import embed_fast  # lambda/dllm/embed_fast.py
 
@@ -422,7 +430,8 @@ def main() -> None:
 
     pretrain(config=cfg, forward_step_func=MDLMStep(mask_token_id=args.mask_token_id,
                                                        masked_logits_only=bool(preset.get("masked_logits")),
-                                                       masked_logits_pad_ce=bool(preset.get("masked_logits_pad_ce"))))
+                                                       masked_logits_pad_ce=bool(preset.get("masked_logits_pad_ce")),
+                                                       masked_last_layer=bool(preset.get("masked_last_layer"))))
 
     if torch.distributed.is_initialized():
         torch.distributed.barrier()
