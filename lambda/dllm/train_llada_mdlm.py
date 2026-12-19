@@ -425,7 +425,8 @@ def main() -> None:
     apply_overrides(cfg, OmegaConf.to_container(merged, resolve=True), excluded)
     if get_rank_safe() == 0:
         print(f"preset={args.preset} tp={args.tp} mbs={args.mbs} set={preset['set']}"
-              f" masked_logits_only={bool(preset.get('masked_logits'))}", flush=True)
+              f" masked_logits_only={bool(preset.get('masked_logits'))}"
+              f" masked_last_layer={bool(preset.get('masked_last_layer'))}", flush=True)
         cfg.print_yaml()
 
     pretrain(config=cfg, forward_step_func=MDLMStep(mask_token_id=args.mask_token_id,
