@@ -182,6 +182,9 @@ _CS38 = {**_CS37, "env": {**_CS37.get("env", {}), "LLADA_FC1_QUACK_CFG": "256,25
 # and the separate dSwiGLU kernel go away. TE op-fuser backward fusion (SwiGLU + fc2); fc2 wgrad unchanged.
 # dSwiGLU in fp32 from the fp32 dgrad accumulator (quack's dswiglu).
 _CS39 = {**_CS37, "fc2_dswiglu": True}
+# cs39 + LM head: slice the padded per-token CE instead of the padded logits (llada-v1-lmhead-pad-ce; MDLMStep
+# masked_logits_pad_ce): drops a logits-sized zero-fill (~3 GB) from every micro-batch's backward.
+_CS41 = {**_CS39, "masked_logits_pad_ce": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -219,6 +222,7 @@ PRESETS = {
     "cs37_cs35_fc1_swiglu": _CS37,
     "cs38_cs37_quack_256x256": _CS38,
     "cs39_cs37_fc2_dswiglu": _CS39,
+    "cs41_cs39_lmhead_pad_ce": _CS41,
 }
 
 
@@ -401,7 +405,8 @@ def main() -> None:
         cfg.print_yaml()
 
     pretrain(config=cfg, forward_step_func=MDLMStep(mask_token_id=args.mask_token_id,
-                                                       masked_logits_only=bool(preset.get("masked_logits"))))
+                                                       masked_logits_only=bool(preset.get("masked_logits")),
+                                                       masked_logits_pad_ce=bool(preset.get("masked_logits_pad_ce"))))
 
     if torch.distributed.is_initialized():
         torch.distributed.barrier()

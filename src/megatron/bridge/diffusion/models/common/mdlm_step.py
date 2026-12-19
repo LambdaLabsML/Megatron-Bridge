@@ -30,6 +30,11 @@ masked_logits_only=True computes the vocabulary projection and cross entropy onl
 are gathered at the masked positions before the output layer, and the per-token CE is scattered back into a
 zero [batch, seq] grid so the loss function is unchanged. Loss and gradients are the same as computing every
 logit (unmasked positions have weight 0); only rounding of the reductions differs.
+
+masked_logits_pad_ce=True (with masked_logits_only) keeps the zero rows that pad the masked count to a multiple of 16
+through the cross entropy and slices the [n + pad] per-token CE instead of the [n + pad, vocab] logits: the logits
+slice's backward zero-fills a full logits-sized gradient (~3 GB, ~0.5 ms per micro-batch at MBS 3 x 8192). The pad
+rows' CE gets zero gradient, so their logits gradient is zero either way.
 """
 
 import logging
@@ -55,9 +60,11 @@ class MDLMStep:
     """Forward step for masked-diffusion (MDLM / LLaDA) training."""
 
     def __init__(self, mask_token_id: int = 126336, eps: float = 1e-3, seed: int = 1234,
-                 check_bidirectional: bool = True, masked_logits_only: bool = False):
+                 check_bidirectional: bool = True, masked_logits_only: bool = False,
+                 masked_logits_pad_ce: bool = False):
         self.mask_token_id = mask_token_id
         self.masked_logits_only = masked_logits_only
+        self.masked_logits_pad_ce = masked_logits_pad_ce
         self.eps = eps
         self.seed = seed
         self.check_bidirectional = check_bidirectional
@@ -102,7 +109,7 @@ class MDLMStep:
             # [b, s] -> [s, b]: the decoder's hidden states are sequence-major
             sel = masked_indices.transpose(0, 1).contiguous()
             per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None,
-                                 labels=tokens, output_processor=_masked_logits_ce, output_processor_context=sel)
+                                 labels=tokens, output_processor=_masked_logits_ce, output_processor_context=(sel, self.masked_logits_pad_ce))
         else:
             per_token_ce = model(input_ids=noisy_tokens, position_ids=position_ids, attention_mask=None,
                                  labels=tokens)
@@ -137,7 +144,7 @@ class MDLMStep:
 def _masked_logits_ce(*, hidden_states, output_layer, output_weight, labels, context, compute_language_model_loss,
                       scale_logits, runtime_gather_output, **_unused):
     """GPTModel output_processor: logits + CE at masked positions only; returns per-token CE [b, s]."""
-    sel = context  # bool [s, b]
+    sel, pad_ce = context  # bool [s, b]; slice the CE (not the logits) when padding
     assert not getattr(output_layer, "sequence_parallel", False), "masked_logits_only needs the full sequence (no SP)"
     h = hidden_states[sel]  # [s, b, h] -> [n, h]
     n = h.shape[0]
@@ -145,10 +152,14 @@ def _masked_logits_ce(*, hidden_states, output_layer, output_weight, labels, con
     if pad:
         h = torch.cat([h, h.new_zeros(pad, h.shape[1])])
     logits, _ = output_layer(h.unsqueeze(1), weight=output_weight, runtime_gather_output=runtime_gather_output)
-    logits = logits[:n]
+    lab = labels.transpose(0, 1)[sel]  # [n]
+    if pad and pad_ce:
+        lab = torch.cat([lab, lab.new_zeros(pad)])  # any valid id: the pad rows' CE is sliced off (zero grad)
+    else:
+        logits = logits[:n]
     logits = scale_logits(logits)
-    lab = labels.transpose(0, 1)[sel].unsqueeze(0)  # [1, n]; the loss transposes it to [n, 1] like the logits
-    ce = compute_language_model_loss(lab, logits)  # [1, n]
+    ce = compute_language_model_loss(lab.unsqueeze(0), logits)  # [1, n(+pad)]; the loss transposes labels to [n, 1]
+    ce = ce[:, :n]
     full = torch.zeros(sel.shape, dtype=ce.dtype, device=ce.device).masked_scatter(sel, ce.reshape(-1))
     return full.transpose(0, 1).contiguous()  # [b, s]
 
