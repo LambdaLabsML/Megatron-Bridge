@@ -711,6 +711,33 @@ losses 11.7994-11.8000 (cs44 11.8080-11.8086). That gap is 0.07% and comes from 
 now rounds once in the GEMM epilogue instead of rounding the GEMM output first. It is inside the spread seen
 at earlier iterations (cs46 is higher than cs44 at iterations 8-9): iteration 3 of two cs44 runs differed by 1.2e-2 in the 4-layer smoke.
 
+## llada-v1-attn-masked-resid-add (2026-12-19) - cs45 + cs46 stacked (cs48)
+
+cs48 runs both on top of cs44: the last layer's attention queries, O-proj and residual on the masked rows only
+(cs45), and the residual add folded into the O-proj / fc2 forward GEMMs (cs46). Both hook the step after the
+core attention, so `residual_fwd_add` installs first. `last_layer_attn_masked`'s `forward_post_core_attn` then
+gathers the residual that `residual_fwd_add` stashed into the same masked-row order as the attention output, so
+the last layer's masked-row O-proj also adds it in the GEMM epilogue. The bda step skips its own residual gather
+when the output already carries the residual.
+
+1-GPU 4-layer smoke (job 44151): iteration-1 loss 12.29204 and grad norm 4.731 (cs44 / cs45 / cs46:
+12.290-12.292, 4.735-4.743). The profile has 16 fewer standalone add kernels than cs45 (49 vs 65): the
+O-proj and fc2 adds of 4 layers x 2 micro-batches, including the last layer's masked-row O-proj.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, alternating:
+
+| run | job | step s | data tok/s/GPU | TF/GPU (performed FLOPs) |
+|---|---|---|---|---|
+| cs45 | 44152 | 30.59 | 34,546 | 1921.8 |
+| **cs48 = cs45 + GEMM + residual add** | 44153 | **30.45** | **34,701 (+0.45%)** | **1930.4** |
+| cs45 | 44154 | 30.60 | 34,540 | 1921.5 |
+| cs48 | 44155 | 30.46 | 34,693 (+0.44%) | 1930.0 |
+
+cs48 vs the adjacent cs45: +0.45% and +0.44% tok/s, the sum of cs45's and cs46's separate gains over cs44
+(+0.47% and +0.29%, measured in separate A/Bs). Iteration-10 losses 11.7987-11.7990 (cs45 11.8086-11.8087).
+That is the same 0.07% shift cs46 showed against cs44, from the one-rounding epilogue add. It does not grow:
+cs48 is higher than cs45 at iterations 8-9.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -741,6 +768,7 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs44 + last layer's MLP / final norm / LM head on masked rows only | 44108 | 516 | 30.65 | 34,478 | 2.40x | 1926.6 (performed FLOPs) |
 | cs45 + last layer's attention queries / O-proj / residual on masked rows only | 44145 | 516 | 30.55 | 34,595 | 2.41x | 1924.5 (performed FLOPs) |
 | cs46 + residual add folded into the O-proj / fc2 forward GEMMs (on cs44, not cs45) | 44137 | 516 | 30.64 | 34,492 | 2.40x | 1927.4 (performed FLOPs) |
+| **cs48 = cs45 + cs46 (all optimizations stacked)** | 44153 | 516 | 30.45 | **34,701** | **2.42x** | 1930.4 (performed FLOPs) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
