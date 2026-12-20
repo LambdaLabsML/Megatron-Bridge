@@ -223,6 +223,10 @@ _CS53 = {**_CS52, "env": {**_CS52["env"], "LLADA_QKV_DELAYED": "1"}}
 # per-element gather made the fused kernel slower than the two kernels it replaced (493 vs 310 us); this one is 193 us.
 _CS54 = {**_CS52, "env": {**_CS52["env"], "LLADA_DQ_ACC_V2": "1"}}
 _CS55 = {**_CS53, "env": {**_CS53["env"], "LLADA_DQ_ACC_V2": "1"}}
+# cs54 with each residual-stream gradient add folded into the RMSNorm backward of the same tensor, and the producer
+# GEMM's FP8 E5M2 grad cast done in that kernel too (resid_grad_fold.py + rmsnorm_bwd_fused.py); cs58 without the cast.
+_CS57 = {**_CS54, "resid_grad_fold": True}
+_CS58 = {**_CS57, "env": {**_CS57["env"], "LLADA_RESID_GRAD_CAST": "0"}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -273,6 +277,8 @@ PRESETS = {
     "cs53_cs52_qkv_delayed": _CS53,
     "cs54_cs52_dq_acc_v2": _CS54,
     "cs55_cs53_dq_acc_v2": _CS55,
+    "cs57_cs54_resid_grad_fold": _CS57,
+    "cs58_cs57_no_cast": _CS58,
 }
 
 
@@ -442,6 +448,10 @@ def main() -> None:
         # which wrap its forward_post_core_attn and pass it the gathered residual
 
         residual_fwd_add.install()
+        if preset.get("resid_grad_fold"):
+            import resid_grad_fold  # lambda/dllm/resid_grad_fold.py; hooks residual_fwd_add's fused GEMM + add
+
+            resid_grad_fold.install()
     if os.environ.get("LLADA_STEP_PROBE"):
         import step_probe  # lambda/dllm/step_probe.py (measurement only)
 

@@ -23,6 +23,7 @@ import functools
 import torch
 
 stats = {"fused": 0, "fallback": 0, "mlp": 0, "proj": 0, "bda_skip": 0}
+FOLD_HOOK = None  # resid_grad_fold._fold_hook (cs57): (args, add ctx, residual, out) after a fused GEMM + add
 _FP8 = {}
 
 
@@ -93,6 +94,8 @@ def _make_fused_op_class():
             gemm_add(x8, w8.t(), resid.reshape(-1, N), out=out.view(-1, N), alpha=alpha,
                      out_dtype=torch.bfloat16, tuned=False)
             linear.forward_setup_context([lctx], args, (None, None))
+            if FOLD_HOOK is not None:
+                FOLD_HOOK(args, actx, resid, out)
             if stats["fused"] == 0:
                 print(f"[residual_fwd_add] GEMM + residual add active (x {tuple(x.shape)}, w {tuple(w8.shape)})",
                       flush=True)
