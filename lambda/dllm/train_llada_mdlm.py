@@ -209,6 +209,16 @@ _CS48 = {**_CS45, "residual_fwd_add": True}
 # (MCore's default), cs50 keeps it but defers the 198 per-step host syncs to one flag read before the optimizer update.
 _CS49 = {**_CS48, "grad_nan_check": "off", "set": {**_CS48["set"], "ddp.check_for_nan_in_grad": False}}
 _CS50 = {**_CS48, "grad_nan_check": "deferred"}
+# cs50 with less cast / scale glue (llada-v1-cast-trim; needs EXTRA_PYTHONPATH=ref/fa4_probe/fp8bwd_v5 for FA4's
+# return_dq_accum): the RoPE backward reads dQ straight from FA4's fp32 accumulator (FA4's dQ postprocess and the bf16
+# dQ round trip are gone), the FA4 FP8 scale vector is one launch instead of ~12, and the fused-MLP amax/scale_inv
+# finalize is one launch instead of 3 / 5. Same float32 operations as cs50 (bit-exact, test_cast_trim.py).
+_CS52 = {**_CS50, "env": {**_CS50.get("env", {}), "LLADA_DQ_ACCUM_ROPE": "1", "LLADA_FA4_FUSED_SCALES": "1",
+                          "LLADA_AMAX_FINALIZE": "1"}}
+# cs52 + delayed scaling for the attention Q/K/V FP8 cast: scale from this layer's amax history (like the linears),
+# amax recorded inside the cast kernel; drops the separate amax pass over Q/K/V. Numerics change (stale scale,
+# saturating cast).
+_CS53 = {**_CS52, "env": {**_CS52["env"], "LLADA_QKV_DELAYED": "1"}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -255,6 +265,8 @@ PRESETS = {
     "cs48_cs45_residual_fwd_add": _CS48,
     "cs49_cs48_grad_nan_check_off": _CS49,
     "cs50_cs48_grad_nan_check_deferred": _CS50,
+    "cs52_cs50_cast_trim": _CS52,
+    "cs53_cs52_qkv_delayed": _CS53,
 }
 
 

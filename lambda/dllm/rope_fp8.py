@@ -109,6 +109,49 @@ def _rope_cast_kernel(
     tl.store(out_ptr + 2 * plane + o + HALF + c[None, :], (v2 * scale).to(tl.float8e4nv), mask=m)
 
 
+@triton.jit
+def _rope_cast_delayed_kernel(
+    x_ptr, cos_ptr, sin_ptr, hist_ptr, cur, nxt, scale_inv_ptr, out_ptr, n_rows, BH,
+    D: tl.constexpr, BLOCK_R: tl.constexpr, HIST: tl.constexpr,
+):
+    """Delayed scaling (cs53, LLADA_QKV_DELAYED=1): scale from the amax history of this layer's earlier calls (every
+    slot except `cur`, filled by this call, and `nxt`, cleared by it for the next call), cast with saturation, and
+    this call's amax recorded into hist[cur]. No separate amax pass over Q/K/V."""
+    pid = tl.program_id(0)
+    hs = tl.arange(0, HIST)
+    hv = tl.load(hist_ptr + hs)
+    amax = tl.max(tl.where((hs == cur) | (hs == nxt), 0.0, hv))
+    scale = tl.math.div_rn(tl.full([], FP8_E4M3_MAX, tl.float32), amax)
+    scale = tl.where(scale == float("inf"), FLT_MAX, scale)
+    scale = tl.where((amax == 0.0) | (amax == float("inf")), 1.0, scale)
+    if pid == 0:
+        tl.store(scale_inv_ptr, tl.math.div_rn(tl.full([], 1.0, tl.float32), scale))
+        tl.store(hist_ptr + nxt, 0.0)
+    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    ok = rows < n_rows
+    oq1, oq2, ok1, ok2, v1, v2 = _rope_tile(x_ptr, cos_ptr, sin_ptr, rows, ok, BH, D)
+    mx = tl.maximum(tl.maximum(tl.abs(oq1), tl.abs(oq2)), tl.maximum(tl.abs(ok1), tl.abs(ok2)))
+    mx = tl.maximum(mx, tl.maximum(tl.abs(v1), tl.abs(v2)))
+    tl.atomic_max(hist_ptr + cur, tl.max(tl.where(ok[:, None], mx, 0.0)), sem="relaxed")
+    HALF: tl.constexpr = D // 2
+    c = tl.arange(0, HALF)
+    m = ok[:, None]
+    o = rows.to(tl.int64)[:, None] * D
+    plane = n_rows.to(tl.int64) * D
+    F = FP8_E4M3_MAX
+    tl.store(out_ptr + o + c[None, :], tl.clamp(oq1 * scale, -F, F).to(tl.float8e4nv), mask=m)
+    tl.store(out_ptr + o + HALF + c[None, :], tl.clamp(oq2 * scale, -F, F).to(tl.float8e4nv), mask=m)
+    tl.store(out_ptr + plane + o + c[None, :], tl.clamp(ok1 * scale, -F, F).to(tl.float8e4nv), mask=m)
+    tl.store(out_ptr + plane + o + HALF + c[None, :], tl.clamp(ok2 * scale, -F, F).to(tl.float8e4nv), mask=m)
+    tl.store(out_ptr + 2 * plane + o + c[None, :], tl.clamp(v1 * scale, -F, F).to(tl.float8e4nv), mask=m)
+    tl.store(out_ptr + 2 * plane + o + HALF + c[None, :], tl.clamp(v2 * scale, -F, F).to(tl.float8e4nv), mask=m)
+
+
+QKV_DELAYED = os.environ.get("LLADA_QKV_DELAYED", "0") == "1"
+QKV_HIST = 16  # history slots; 14 earlier calls feed the scale (cur and nxt are excluded)
+_delayed = {}  # layer key (linear_qkv module) -> {"hist": fp32 [QKV_HIST], "n": calls so far}
+
+
 # Tuned on B200 with test_rope_fp8.py (S 8192, B 3, H 32, D 128); override for sweeps.
 CFG = {
     "amax_block": int(os.getenv("LLADA_ROPE_FP8_AMAX_BLOCK", "16")),
@@ -122,6 +165,9 @@ _trig_cache = {}
 # autograd ctx; BWD_HOOK(obj, (dq, dk, dv), freqs4d, D, shape) returns dQKV (shape of the mixed QKV input) or None for the stock TE backward.
 CTX_HOOK = None
 BWD_HOOK = None
+# fa4_fp8_bwd with LLADA_DQ_ACCUM_ROPE=1: the attention backward returns a zero-stride stand-in for dQ and parks the
+# fp32 accumulator here (rope_bwd_fp8.DQAccum), keyed by the stand-in's data_ptr; RopeQKVFP8.backward picks it up.
+DQ_PENDING = {}
 
 
 def _cos_sin(freqs: torch.Tensor):
@@ -135,7 +181,7 @@ def _cos_sin(freqs: torch.Tensor):
     return cos, sin
 
 
-def rope_quantize_qkv(mixed_qkv: torch.Tensor, freqs: torch.Tensor):
+def rope_quantize_qkv(mixed_qkv: torch.Tensor, freqs: torch.Tensor, layer_key=None):
     """mixed_qkv: [S, B, H, 3*D] bf16 contiguous; freqs: [S2>=S, D] fp32 contiguous.
 
     Returns (fp8 buffer [3, S, B, H, D] as torch.float8_e4m3fn, scale_inv [1] fp32)."""
@@ -144,8 +190,23 @@ def rope_quantize_qkv(mixed_qkv: torch.Tensor, freqs: torch.Tensor):
     n_rows = S * B * H
     cos, sin = _cos_sin(freqs)
     out = torch.empty((3, S, B, H, D), dtype=torch.float8_e4m3fn, device=mixed_qkv.device)
-    amax = torch.zeros(1, dtype=torch.float32, device=mixed_qkv.device)
     scale_inv = torch.empty(1, dtype=torch.float32, device=mixed_qkv.device)
+    st = None
+    if QKV_DELAYED and layer_key is not None:
+        st = _delayed.get(layer_key)
+        if st is None:
+            st = _delayed[layer_key] = {"hist": torch.zeros(QKV_HIST, dtype=torch.float32, device=mixed_qkv.device),
+                                        "n": 0}
+        if st["n"] > 0:
+            cur = st["n"] % QKV_HIST
+            st["n"] += 1
+            cb = CFG["cast_block"]
+            _rope_cast_delayed_kernel[(triton.cdiv(n_rows, cb),)](
+                mixed_qkv, cos, sin, st["hist"], cur, (cur + 1) % QKV_HIST, scale_inv, out, n_rows, B * H,
+                D=D, BLOCK_R=cb, HIST=QKV_HIST, num_warps=CFG["cast_warps"])
+            return out, scale_inv
+        st["n"] = 1  # first call on this layer: current scaling, its amax seeds history slot 0
+    amax = st["hist"][0:1] if st is not None else torch.zeros(1, dtype=torch.float32, device=mixed_qkv.device)
     n_sm = torch.cuda.get_device_properties(mixed_qkv.device).multi_processor_count
     ab = CFG["amax_block"]
     grid_a = (min(triton.cdiv(n_rows, ab), n_sm * CFG["amax_progs_per_sm"]),)
@@ -179,7 +240,7 @@ class RopeQKVFP8(torch.autograd.Function):
         S, B = mixed_qkv.shape[:2]
         x = mixed_qkv.view(S, B, H, 3 * D)
         freqs2d = freqs4d.reshape(freqs4d.shape[0], freqs4d.shape[-1])
-        out, scale_inv = rope_quantize_qkv(x, freqs2d)
+        out, scale_inv = rope_quantize_qkv(x, freqs2d, CTX_HOOK() if (QKV_DELAYED and CTX_HOOK is not None) else None)
         quantizer = Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, mixed_qkv.device, columnwise=False)
         data = out.view(torch.uint8)
         parts = [data[0], data[1], data[2]]
@@ -211,8 +272,11 @@ class RopeQKVFP8(torch.autograd.Function):
         from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
 
         (freqs4d,) = ctx.saved_tensors
-        grads = []
-        for g in (dq, dk, dv):
+        dqa = DQ_PENDING.pop(dq.data_ptr(), None) if DQ_PENDING and dq.stride() == (0, 0, 0, 0) else None
+        if dqa is not None and (ctx.qinv is not None or BWD_HOOK is None):
+            dq, dqa = dqa.materialize(), None  # consumers that need dQ itself
+        grads = [dqa] if dqa is not None else []
+        for g in ((dk, dv) if dqa is not None else (dq, dk, dv)):
             if isinstance(g, QuantizedTensorStorage):
                 g = g.dequantize()
             grads.append(g.contiguous())
@@ -221,9 +285,11 @@ class RopeQKVFP8(torch.autograd.Function):
             dq = grads[0] = dq0.view(dq0.shape[0] * dq0.shape[1], -1).index_select(0, ctx.qinv).view(dq0.shape)
         D = ctx.D
         if BWD_HOOK is not None:
-            dqkv = BWD_HOOK(ctx.hook_obj, (dq, dk, dv), freqs4d, D, ctx.in_shape)  # rope_bwd_fp8 (preset rope_bwd_fp8)
+            dqkv = BWD_HOOK(ctx.hook_obj, tuple(grads), freqs4d, D, ctx.in_shape)  # rope_bwd_fp8 (preset rope_bwd_fp8)
             if dqkv is not None:
                 return dqkv, None, None, None, None, None
+        if dqa is not None:
+            grads[0] = dqa.materialize()
         dqkv = tex.fused_qkv_rope_backward(
             *grads, freqs4d, freqs4d, [D, D, D], QKVFormat["sbhd"], False, 1, 0
         )

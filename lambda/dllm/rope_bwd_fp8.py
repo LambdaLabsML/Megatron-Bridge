@@ -87,6 +87,113 @@ def _rope_bwd_cast_kernel(
     tl.atomic_max(amax_ptr, a, sem="relaxed")
 
 
+@triton.jit
+def _rope_bwd_cast_acc_kernel(
+    acc_ptr, perm_ptr, mscale_ptr, dk_ptr, dv_ptr, cos_ptr, sin_ptr, out_ptr, scale_ptr, amax_ptr, scale_inv_ptr,
+    n_rows, B, H, acc_head_stride, sm_scale,
+    sk_s, sk_b, sk_h, sv_s, sv_b, sv_h,
+    FMAX: tl.constexpr, D: tl.constexpr, BM: tl.constexpr, BLOCK_R: tl.constexpr,
+):
+    """_rope_bwd_cast_kernel with dQ read straight from FA4's fp32 dQ accumulator (cs52, LLADA_DQ_ACCUM_ROPE).
+
+    acc [B, H, S_rounded * D] fp32 holds, per (b, h) and 128-row block m, a BM x D tile in the kernel's internal order:
+    element (row r, col c) of block m sits at m * BM * D + perm[r * D + c]. dQ = bf16(acc * (sm_scale * mscale)),
+    exactly what FA4's dQ postprocess writes, so everything downstream matches the unfused path bit for bit."""
+    HALF: tl.constexpr = D // 2
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    scale = tl.load(scale_ptr)
+    qscale = sm_scale * tl.load(mscale_ptr)  # postprocess: scale = softmax_scale * mScale[0]
+    if pid == 0:
+        tl.store(scale_inv_ptr, 1.0 / scale)
+    c = tl.arange(0, HALF)
+    a = tl.zeros([], tl.float32)
+    n_tiles = tl.cdiv(n_rows, BLOCK_R)
+    for t in range(pid, n_tiles, nprog):
+        rows = t * BLOCK_R + tl.arange(0, BLOCK_R)  # row = (s * B + b) * H + h
+        ok = rows < n_rows
+        m = ok[:, None]
+        h = rows % H
+        sb = rows // H
+        b = sb % B
+        s = sb // B
+        s64, b64, h64 = s.to(tl.int64), b.to(tl.int64), h.to(tl.int64)
+        fb = s64[:, None] * D
+        cos1 = tl.load(cos_ptr + fb + c[None, :], mask=m, other=0.0)
+        cos2 = tl.load(cos_ptr + fb + HALF + c[None, :], mask=m, other=0.0)
+        sin1 = tl.load(sin_ptr + fb + c[None, :], mask=m, other=0.0)
+        sin2 = tl.load(sin_ptr + fb + HALF + c[None, :], mask=m, other=0.0)
+        tile = (b64 * H + h64) * acc_head_stride + (s64 // BM) * (BM * D)
+        pr = (s % BM)[:, None] * D
+        p1 = tl.load(perm_ptr + pr + c[None, :], mask=m, other=0)
+        p2 = tl.load(perm_ptr + pr + HALF + c[None, :], mask=m, other=0)
+        q1 = (tl.load(acc_ptr + tile[:, None] + p1, mask=m, other=0.0) * qscale).to(tl.bfloat16).to(tl.float32)
+        q2 = (tl.load(acc_ptr + tile[:, None] + p2, mask=m, other=0.0) * qscale).to(tl.bfloat16).to(tl.float32)
+        ko = (s64 * sk_s + b64 * sk_b + h64 * sk_h)[:, None]
+        vo = (s64 * sv_s + b64 * sv_b + h64 * sv_h)[:, None]
+        k1 = tl.load(dk_ptr + ko + c[None, :], mask=m, other=0.0).to(tl.float32)
+        k2 = tl.load(dk_ptr + ko + HALF + c[None, :], mask=m, other=0.0).to(tl.float32)
+        v1 = tl.load(dv_ptr + vo + c[None, :], mask=m, other=0.0).to(tl.float32)
+        v2 = tl.load(dv_ptr + vo + HALF + c[None, :], mask=m, other=0.0).to(tl.float32)
+        gq1 = (q1 * cos1 + q2 * sin2).to(tl.bfloat16).to(tl.float32)
+        gq2 = (q2 * cos2 - q1 * sin1).to(tl.bfloat16).to(tl.float32)
+        gk1 = (k1 * cos1 + k2 * sin2).to(tl.bfloat16).to(tl.float32)
+        gk2 = (k2 * cos2 - k1 * sin1).to(tl.bfloat16).to(tl.float32)
+        mx = tl.maximum(tl.maximum(tl.abs(gq1), tl.abs(gq2)), tl.maximum(tl.abs(gk1), tl.abs(gk2)))
+        mx = tl.maximum(mx, tl.maximum(tl.abs(v1), tl.abs(v2)))
+        a = tl.maximum(a, tl.max(tl.where(m, mx, 0.0)))
+        o = rows.to(tl.int64)[:, None] * (3 * D)
+        ty = out_ptr.dtype.element_ty
+        tl.store(out_ptr + o + c[None, :], tl.clamp(gq1 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + HALF + c[None, :], tl.clamp(gq2 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + D + c[None, :], tl.clamp(gk1 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + D + HALF + c[None, :], tl.clamp(gk2 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + 2 * D + c[None, :], tl.clamp(v1 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + 2 * D + HALF + c[None, :], tl.clamp(v2 * scale, -FMAX, FMAX).to(ty), mask=m)
+    tl.atomic_max(amax_ptr, a, sem="relaxed")
+
+
+@triton.jit
+def _dq_from_acc_kernel(acc_ptr, perm_ptr, mscale_ptr, dq_ptr, n_rows, B, H, acc_head_stride, sm_scale,
+                        D: tl.constexpr, BM: tl.constexpr, BLOCK_R: tl.constexpr):
+    """FA4's dQ postprocess (fp32 accumulator -> bf16 dQ [S, B, H, D] contiguous) for paths that need dQ itself."""
+    pid = tl.program_id(0)
+    c = tl.arange(0, D)
+    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    ok = rows < n_rows
+    m = ok[:, None]
+    h = rows % H
+    sb = rows // H
+    b = sb % B
+    s = sb // B
+    qscale = sm_scale * tl.load(mscale_ptr)
+    tile = (b.to(tl.int64) * H + h) * acc_head_stride + (s.to(tl.int64) // BM) * (BM * D)
+    p = tl.load(perm_ptr + (s % BM)[:, None] * D + c[None, :], mask=m, other=0)
+    x = tl.load(acc_ptr + tile[:, None] + p, mask=m, other=0.0) * qscale
+    tl.store(dq_ptr + rows.to(tl.int64)[:, None] * D + c[None, :], x.to(tl.bfloat16), mask=m)
+
+
+class DQAccum:
+    """dQ still inside FA4's fp32 accumulator (fa4_fp8_bwd with LLADA_DQ_ACCUM_ROPE=1): acc [B, H, S_r * D],
+    perm [BM * D] int32 (tile order, see _rope_bwd_cast_acc_kernel), mscale [1] fp32 device, sm_scale float,
+    shape (S, B, H, D) of the dQ it stands for (sbhd)."""
+
+    __slots__ = ("acc", "perm", "mscale", "sm_scale", "shape", "BM")
+
+    def __init__(self, acc, perm, mscale, sm_scale, shape, BM):
+        self.acc, self.perm, self.mscale, self.sm_scale, self.shape, self.BM = acc, perm, mscale, sm_scale, shape, BM
+
+    def materialize(self):
+        S, B, H, D = self.shape
+        dq = torch.empty((S, B, H, D), dtype=torch.bfloat16, device=self.acc.device)
+        n_rows = S * B * H
+        br = 32
+        _dq_from_acc_kernel[(triton.cdiv(n_rows, br),)](
+            self.acc, self.perm, self.mscale, dq, n_rows, B, H, self.acc.stride(1), self.sm_scale,
+            D=D, BM=self.BM, BLOCK_R=br, num_warps=4)
+        return dq
+
+
 def _fp8_info(tex_dtype):
     import transformer_engine_torch as tex
 
@@ -123,6 +230,30 @@ def rope_bwd_cast(dq, dk, dv, cos, sin, quantizer, out_shape=None):
                         fp8_dtype=quantizer.dtype, requires_grad=False, data_transpose=None, quantizer=quantizer)
 
 
+def rope_bwd_cast_acc(dqa, dk, dv, cos, sin, quantizer, out_shape=None):
+    """rope_bwd_cast with dQ given as a DQAccum (FA4's fp32 accumulator); same output."""
+    from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor
+
+    S, B, H, D = dqa.shape
+    tdt, fmax = _fp8_info(quantizer.dtype)
+    out = torch.empty((S, B, H * 3 * D), dtype=tdt, device=dk.device)
+    scale_inv = torch.empty(1, dtype=torch.float32, device=dk.device)
+    n_rows = S * B * H
+    n_sm = torch.cuda.get_device_properties(dk.device).multi_processor_count
+    br = CFG["BLOCK_R"]
+    grid = (min(triton.cdiv(n_rows, br), n_sm * CFG["progs_per_sm"]),)
+    _rope_bwd_cast_acc_kernel[grid](
+        dqa.acc, dqa.perm, dqa.mscale, dk, dv, cos, sin, out, quantizer.scale, quantizer.amax, scale_inv,
+        n_rows, B, H, dqa.acc.stride(1), dqa.sm_scale,
+        dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2),
+        FMAX=fmax, D=D, BM=dqa.BM, BLOCK_R=br, num_warps=CFG["num_warps"],
+    )
+    if out_shape is not None:
+        out = out.view(out_shape)
+    return Float8Tensor(shape=out.shape, dtype=torch.bfloat16, data=out.view(torch.uint8), fp8_scale_inv=scale_inv,
+                        fp8_dtype=quantizer.dtype, requires_grad=False, data_transpose=None, quantizer=quantizer)
+
+
 def _grad_quantizer(module):
     """linear_qkv's grad-output quantizer when it runs under delayed scaling, else None."""
     from transformer_engine.pytorch.constants import FP8BwdTensorIdx
@@ -143,11 +274,12 @@ def backward(module, grads, freqs4d, D, shape=None):
     import rope_fp8
 
     q = _grad_quantizer(module)
+    dqa = grads[0] if isinstance(grads[0], DQAccum) else None
     ok = (
         q is not None
-        and all(g.dtype == torch.bfloat16 and g.dim() == 4 and g.stride(-1) == 1 for g in grads)
-        and grads[0].shape == grads[1].shape == grads[2].shape
-        and grads[0].shape[-1] == D
+        and all(g.dtype == torch.bfloat16 and g.dim() == 4 and g.stride(-1) == 1 for g in grads[(dqa is not None):])
+        and (tuple(grads[0].shape) == tuple(grads[1].shape) == tuple(grads[2].shape))
+        and grads[1].shape[-1] == D
         and freqs4d.shape[-1] == D
     )
     if not ok:
@@ -161,6 +293,11 @@ def backward(module, grads, freqs4d, D, shape=None):
               f"strides {[tuple(g.stride()) for g in grads]})", flush=True)
     stats["fused"] += 1
     cos, sin = rope_fp8._cos_sin(freqs4d.reshape(freqs4d.shape[0], freqs4d.shape[-1]))
+    if dqa is not None:
+        if stats.get("acc", 0) == 0:
+            print("[rope_bwd_fp8] dQ read straight from FA4's fp32 accumulator (no dQ postprocess)", flush=True)
+        stats["acc"] = stats.get("acc", 0) + 1
+        return rope_bwd_cast_acc(dqa, grads[1], grads[2], cos, sin, q, out_shape=shape)
     return rope_bwd_cast(*grads, cos, sin, q, out_shape=shape)
 
 

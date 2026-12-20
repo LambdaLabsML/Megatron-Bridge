@@ -18,6 +18,8 @@ dswiglu (rcp.approx sigmoid).
 
 import torch
 
+import amax_finalize
+
 import quack_mixed_fp8
 
 quack_mixed_fp8.install()
@@ -73,5 +75,7 @@ def fc2_dgrad_dswiglu(dy8, w8, h, alpha, g_scale, g_amax, g_dtype=torch.float8_e
         alpha=alpha,
         gscale=g_scale,
     )
+    if amax_finalize.ENABLED:
+        return out, amax_finalize.finalize(g_amax, g_scale, res["amax_g"], res["amax_u"])
     torch.maximum(g_amax, torch.maximum(res["amax_g"].amax(), res["amax_u"].amax()).reshape(1), out=g_amax)
     return out, torch.reciprocal(g_scale)

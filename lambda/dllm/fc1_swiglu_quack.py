@@ -15,6 +15,8 @@ and writes the usual [gate | up] gradient, so fc1's backward is unchanged.
 
 import torch
 
+import amax_finalize
+
 import quack_mixed_fp8
 
 quack_mixed_fp8.install()  # before any quack GEMM module import (fc2_dswiglu_quack needs mixed E5M2 x E4M3)
@@ -78,5 +80,7 @@ def fc1_swiglu(x8, w8, alpha, y_scale, y_amax, y_dtype=torch.float8_e4m3fn, tune
         alpha=alpha,
         yscale=y_scale,
     )
+    if amax_finalize.ENABLED:
+        return h, y8, amax_finalize.finalize(y_amax, y_scale, res["amax"])
     torch.maximum(y_amax, res["amax"].amax().reshape(1), out=y_amax)
     return h, y8, torch.reciprocal(y_scale)

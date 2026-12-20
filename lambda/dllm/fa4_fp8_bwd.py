@@ -45,6 +45,73 @@ def _note(msg):
         print(f"[fa4_fp8_bwd] {msg}", flush=True)
 
 
+DQ_ACCUM = os.environ.get("LLADA_DQ_ACCUM_ROPE", "0") == "1"  # cs52: hand dQ to the RoPE backward as fp32 accumulator
+FUSED_SCALES = os.environ.get("LLADA_FA4_FUSED_SCALES", "0") == "1"  # cs52: one kernel for the scale vector
+_perm_cache = {}
+
+
+def _dq_perm(fai, device):
+    """Order of FA4's fp32 dQ accumulator inside one BM x D block: perm[r * D + c] = offset of dQ[r, c].
+
+    Derived from FA4's own dQ postprocess on two synthetic blocks (low and high base-128 digits of the offset, both
+    exact in bf16), so it follows whatever TMEM / reduce layout the backward kernel uses."""
+    post = fai._flash_attn_bwd.last_dq_post
+    key = tuple(sorted((k, str(v)) for k, v in post.items())) + (str(device),)
+    hit = _perm_cache.get(key)
+    if hit is not None:
+        return hit
+    BM, D = post["block_size"], post["hdim"]
+    assert post["head_dim_rounded"] == D and D <= 128 and BM * D <= 128 * 128
+    idx = torch.arange(BM * D, device=device, dtype=torch.int32)
+    digits = []
+    for acc in ((idx % 128).float(), (idx // 128).float()):
+        out = torch.empty(1, BM, 1, D, dtype=torch.bfloat16, device=device)
+        fai._bwd_postprocess_convert(
+            acc.view(1, 1, BM * D), out, 1.0, None, None, post["arch"], post["dtype"], D, BM, post["num_threads"],
+            post["atom_layout"], post["swap_ab"], use_2cta_instrs=post["use_2cta_instrs"], cluster_size=1,
+            mscale=None)
+        digits.append(out.view(BM * D).float().round().to(torch.int32))
+    perm = (digits[1] * 128 + digits[0]).contiguous()
+    assert torch.equal(perm.sort().values, idx), "dQ accumulator order is not a permutation of one block"
+    _perm_cache[key] = (perm, BM)
+    _note(f"dQ accumulator block order derived ({BM}x{D}, identity={bool(torch.equal(perm, idx))})")
+    return perm, BM
+
+
+def _scales_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def k(qd_ptr, kd_ptr, vd_ptr, dod_ptr, prev_ptr, out_ptr, sm, p, HAS_PREV: tl.constexpr):
+        """The fp8_scales vector of _impl in one launch, same float32 operation order as the torch expressions
+        (torch's `scalar / t` is a reciprocal then a multiply). out[8] = c (kept for the next call's amax)."""
+        qd = tl.load(qd_ptr)
+        kd = tl.load(kd_ptr)
+        vd = tl.load(vd_ptr)
+        dod = tl.load(dod_ptr)
+        if HAS_PREV:
+            amax = tl.math.div_rn(tl.load(prev_ptr + 4), tl.load(prev_ptr + 8))  # scales[4:5] / c of that call
+        else:
+            amax = tl.full([], 1.0, tl.float32)
+        amax = tl.maximum(amax, 1e-30)  # clamp_min
+        c = tl.math.div_rn(tl.full([], 1.0, tl.float32), amax) * 224.0
+        tl.store(out_ptr + 0, qd * kd)
+        tl.store(out_ptr + 1, tl.math.div_rn(c * vd * dod, p))
+        tl.store(out_ptr + 2, tl.math.div_rn(sm * qd, c))
+        tl.store(out_ptr + 3, tl.math.div_rn(dod, p))
+        tl.store(out_ptr + 4, 0.0)
+        tl.store(out_ptr + 5, tl.math.div_rn(c, p))
+        tl.store(out_ptr + 6, tl.math.div_rn(kd, c))
+        tl.store(out_ptr + 7, 0.0)
+        tl.store(out_ptr + 8, c)
+
+    return k
+
+
+_SK = []
+
+
 def _fai():
     import cutlass.cute as cute
     import quack.activation as qa
@@ -123,14 +190,23 @@ def _impl(args):
     do8, dod = do_fp8._data.view(torch.float8_e4m3fn), do_fp8._scale_inv.reshape(1).float()
 
     key = args.layer_number  # TE builds new quantizer objects per call; the layer number is stable
-    amax_prev = _state.get(key)
-    if amax_prev is None:
-        amax_prev = torch.ones(1, device=dout.device, dtype=torch.float32)
-    c = DS_TARGET / amax_prev.clamp_min(1e-30)
     p = 2.0**P_SHIFT
     sm = float(args.attn_scale)
-    scales = torch.cat([qd * kd, c * vd * dod / p, sm * qd / c, dod / p, torch.zeros_like(c), c / p, kd / c,
-                        torch.zeros_like(c)])
+    if FUSED_SCALES:
+        if not _SK:
+            _SK.append(_scales_kernel())
+        prev = _state.get(key)
+        scales9 = torch.empty(9, device=dout.device, dtype=torch.float32)
+        _SK[0][(1,)](qd, kd, vd, dod, prev if prev is not None else scales9, scales9, sm, p,
+                     HAS_PREV=prev is not None, num_warps=1)
+        scales, c = scales9[:8], None
+    else:
+        amax_prev = _state.get(key)
+        if amax_prev is None:
+            amax_prev = torch.ones(1, device=dout.device, dtype=torch.float32)
+        c = DS_TARGET / amax_prev.clamp_min(1e-30)
+        scales = torch.cat([qd * kd, c * vd * dod / p, sm * qd / c, dod / p, torch.zeros_like(c), c / p, kd / c,
+                            torch.zeros_like(c)])
 
     lse = args.softmax_stats
     lse = lse.reshape(lse.shape[0], lse.shape[1], lse.shape[2])  # [b, h, s, 1] -> [b, h, s]
@@ -146,12 +222,29 @@ def _impl(args):
         seqused_q = args.cu_seqlens_q.diff().to(torch.int32)
         extra["seqused_q"] = seqused_q
         extra["seqused_k"] = args.cu_seqlens_kv.diff().to(torch.int32)
+    use_acc = DQ_ACCUM and seqused_q is None and layout.startswith("sbhd")
+    if use_acc:
+        extra["return_dq_accum"] = True
     dq, dk, dv = fai._flash_attn_bwd(
         _bshd(q8, layout), _bshd(k8, layout), _bshd(v8, layout), _bshd(out, layout), _bshd(do8, layout), lse,
         softmax_scale=sm, dout_bf16=_bshd(dout, layout), fp8_scales=scales, p_shift=P_SHIFT, **extra,
     )[:3]
     if do_amax:
-        _state[key] = scales[4:5] / c  # this call's amax(dS), for the following calls on this layer
+        # this call's amax(dS), for the following calls on this layer (fused: the kernel derives it from scales9)
+        _state[key] = scales9 if FUSED_SCALES else scales[4:5] / c
+    if use_acc:
+        import rope_bwd_fp8
+        import rope_fp8
+
+        perm, BM = _dq_perm(fai, dq.device)
+        stand_in = torch.empty((), dtype=torch.bfloat16, device=dq.device).expand(shape4)  # sbhd, zero bytes
+        rope_fp8.DQ_PENDING[stand_in.data_ptr()] = rope_bwd_fp8.DQAccum(dq, perm, scales[6:7], sm, tuple(shape4), BM)
+        if len(rope_fp8.DQ_PENDING) > 4:
+            raise RuntimeError("fa4_fp8_bwd: dQ accumulators are not being picked up by the RoPE backward")
+        dk, dv = [_bshd(t, layout) for t in (dk, dv)]
+        if stats["fa4"] == 1:
+            _note("dQ handed to the RoPE backward as FA4's fp32 accumulator (dQ postprocess skipped)")
+        return stand_in, dk, dv, None, None
     if stats["fa4"] == 1:
         _note(f"FA4 single-pass FP8 backward active (layout {layout}, shape {tuple(shape4)}, "
               f"flash_attn from {os.path.dirname(fai.__file__)})")
