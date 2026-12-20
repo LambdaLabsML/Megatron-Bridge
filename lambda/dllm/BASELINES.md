@@ -768,6 +768,43 @@ cs50 vs cs48: +0.12% (mean 34,790 vs 34,751), which matches the ~21 ms per step 
 syncs. cs50 matches cs49 within noise, so deferring the check costs nothing. Iteration-10 losses 11.7987-11.8002
 for all three.
 
+## llada-v1-cast-trim (2026-12-20) - dQ from FA4's fp32 accumulator into the RoPE backward, fewer scale launches (cs54)
+
+cs50 profile (job 44426, one micro-batch window, rank 0): besides GEMMs and attention, ~5-6% of the window is format
+conversion glue. cs54 removes the parts that can go without changing a single value:
+
+- dQ: FA4's dQ postprocess read the fp32 accumulator and wrote a bf16 dQ (142 us per layer); the RoPE backward
+  (`rope_bwd_fp8`, 168 us) read it back. With `return_dq_accum` (fa4_fp8_bwd.patch, now the v5 build) FA4 skips the
+  postprocess; `fa4_fp8_bwd.py` returns a zero-byte stand-in for dQ and parks the accumulator for `rope_fp8`'s backward,
+  whose kernel reads it directly. The accumulator's in-block order (runs of 4 floats; derived at startup from FA4's
+  own postprocess and checked against the formula the kernel hard-codes) is read in 16-byte vectors, consecutive
+  sequence rows per program: 193 us vs 142 + 168 (job 44444). It applies the postprocess's exact scale and bf16
+  rounding, so the FP8 dQKV bytes and amax are bit-identical (`test_cast_trim.py`, job 44427).
+- cs52 is the first version, a per-element gather through the order table: 493 us, slower than unfused (44428).
+- FA4 FP8 scale vector: ~12 one-element torch kernels per layer -> one Triton launch, same float32 operation order
+  (torch's `scalar / t` is a reciprocal then a multiply), bit-identical over 200 random trials.
+- fc1-SwiGLU / fc2-dSwiGLU epilogues: the amax reduce + maximum + reciprocal tail (3 / 5 launches) -> one launch
+  (`amax_finalize.py`), bit-identical including NaN propagation.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, same session, FA4 build v5 for all runs (v5 = v3 plus the
+opt-in `return_dq_accum`):
+
+| run | jobs | step s | data tok/s/GPU | TF/GPU (performed FLOPs) |
+|---|---|---|---|---|
+| cs50 | 44429, 44432, 44447 | 30.39 / 30.47 / 30.40 | 34,779 / 34,683 / 34,759 | 1934.8 / 1929.5 / 1933.6 |
+| cs52 = cs50 + cast trim, gather version | 44428 | 30.62 | 34,518 | 1920.3 |
+| **cs54 = cs52 with the vectorized accumulator read** | 44445, 44448 | **30.25 / 30.24** | **34,940 / 34,948** | **1943.7 / 1944.1** |
+| cs55 = cs54 + delayed Q/K/V scaling (numerics change, not adopted) | 44446, 44449 | 30.13 / 30.10 | 35,069 / 35,110 | 1950.9 / 1953.1 |
+
+cs54 vs cs50: +0.59% (mean 34,944 vs 34,740). Losses match cs50 within run-to-run noise (iteration 1 identical,
+12.57606; iteration 10 11.7992-11.7998 vs 11.7993-11.7996). Peak reserved memory unchanged (149.25 GB).
+
+cs53 / cs55 (`LLADA_QKV_DELAYED=1`, `rope_fp8._rope_cast_delayed_kernel`): the attention Q/K/V FP8 cast takes its
+scale from the layer's amax history and records the new amax in the same kernel, dropping the separate amax pass.
++0.42% over cs54, but the numerics change shows: grad norm is 0.3-1% above cs50 at every iteration (e.g. 17.36 /
+17.38 vs 17.20-17.25 at iteration 7) and iteration-1 loss differs (12.57529 vs 12.57606). Iteration-10 loss is within
+noise (11.7996). Needs a longer loss comparison before it can count.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -799,7 +836,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs45 + last layer's attention queries / O-proj / residual on masked rows only | 44145 | 516 | 30.55 | 34,595 | 2.41x | 1924.5 (performed FLOPs) |
 | cs46 + residual add folded into the O-proj / fc2 forward GEMMs (on cs44, not cs45) | 44137 | 516 | 30.64 | 34,492 | 2.40x | 1927.4 (performed FLOPs) |
 | cs48 = cs45 + cs46 | 44153 | 516 | 30.45 | 34,701 | 2.42x | 1930.4 (performed FLOPs) |
-| **cs50 = cs48 + gradient NaN/Inf check without host syncs (all optimizations stacked)** | 44165 | 516 | 30.35 | **34,824** | **2.43x** | 1937.3 (performed FLOPs) |
+| cs50 = cs48 + gradient NaN/Inf check without host syncs | 44165 | 516 | 30.35 | 34,824 | 2.43x | 1937.3 (performed FLOPs) |
+| **cs54 = cs50 + dQ accumulator into the RoPE backward, fewer scale launches (all optimizations stacked)** | 44448 | 516 | 30.24 | **34,948** | **2.43x** | 1944.1 (performed FLOPs) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),

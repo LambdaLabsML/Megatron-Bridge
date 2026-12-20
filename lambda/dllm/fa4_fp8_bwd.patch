@@ -1,6 +1,6 @@
-diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_postprocess.py v3work/flash_attn/cute/flash_bwd_postprocess.py
---- base/flash_attn/cute/flash_bwd_postprocess.py	2026-12-16 13:23:37.646563590 +0000
-+++ v3work/flash_attn/cute/flash_bwd_postprocess.py	2026-12-16 17:51:25.806169987 +0000
+diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_postprocess.py v5work/flash_attn/cute/flash_bwd_postprocess.py
+--- base/flash_attn/cute/flash_bwd_postprocess.py	2026-12-20 15:15:57.396463543 +0000
++++ v5work/flash_attn/cute/flash_bwd_postprocess.py	2026-12-20 15:15:57.647463322 +0000
 @@ -215,6 +215,7 @@
          scale: cutlass.Float32,
          mCuSeqlensQ: Optional[cute.Tensor],
@@ -34,9 +34,9 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_postprocess.py v3work/fl
          # ///////////////////////////////////////////////////////////////////////////////
          # Get shared memory buffer
          # ///////////////////////////////////////////////////////////////////////////////
-diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v3work/flash_attn/cute/flash_bwd_sm100.py
---- base/flash_attn/cute/flash_bwd_sm100.py	2026-12-16 13:23:37.642683128 +0000
-+++ v3work/flash_attn/cute/flash_bwd_sm100.py	2026-12-16 17:51:26.474731717 +0000
+diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_attn/cute/flash_bwd_sm100.py
+--- base/flash_attn/cute/flash_bwd_sm100.py	2026-12-20 15:15:57.395463544 +0000
++++ v5work/flash_attn/cute/flash_bwd_sm100.py	2026-12-20 15:15:57.829463162 +0000
 @@ -37,6 +37,25 @@
  from flash_attn.cute.softmax import apply_score_mod_inner, apply_score_mod_bwd_inner
  from flash_attn.cute.block_sparsity import BlockSparseTensors
@@ -281,9 +281,9 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v3work/flash_at
      @cute.jit
      def _dq_semaphore_lock_value(
          self,
-diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cute/interface.py
---- base/flash_attn/cute/interface.py	2026-12-16 13:23:37.786468107 +0000
-+++ v3work/flash_attn/cute/interface.py	2026-12-16 17:51:26.467975748 +0000
+diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cute/interface.py
+--- base/flash_attn/cute/interface.py	2026-12-20 15:15:57.417463524 +0000
++++ v5work/flash_attn/cute/interface.py	2026-12-20 15:15:57.601463363 +0000
 @@ -1259,7 +1259,7 @@
  def _compile_bwd_postprocess(
      dtype, hdim, block_size, num_threads, atom_layout, swap_ab,
@@ -324,7 +324,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
          )
  
  
-@@ -1337,6 +1338,10 @@
+@@ -1337,6 +1338,11 @@
      max_seqlen_q: Optional[int] = None,
      max_seqlen_k: Optional[int] = None,
      deterministic: bool = False,
@@ -332,10 +332,11 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
 +    fp8_scales: Optional[torch.Tensor] = None,  # FP8: float32[8] on device, see below
 +    p_shift: float = 0.0,  # FP8: P8 = P * 2**p_shift (via lse_log2)
 +    fp8_ds_amax: bool = True,  # FP8: record amax|dS8| into fp8_scales[4] (False: skip the scan, slot untouched)
++    return_dq_accum: bool = False,  # skip the dQ postprocess; return the fp32 dQ accumulator in place of dq
      dq: Optional[torch.Tensor] = None,
      dk: Optional[torch.Tensor] = None,
      dv: Optional[torch.Tensor] = None,
-@@ -1529,10 +1534,16 @@
+@@ -1529,10 +1535,16 @@
              "lse must have shape (batch_size, num_head, seqlen_q)"
          )
  
@@ -356,7 +357,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
      for t in [cu_seqlens_q, cu_seqlens_k]:
          if t is not None:
              assert t.dtype == torch.int32, "cu_seqlens_q, cu_seqlens_k must be int32"
-@@ -1567,20 +1578,20 @@
+@@ -1567,20 +1579,20 @@
              raise NotImplementedError("Custom user-provided score_mod is not supported on SM8x architectures.")
  
      device = q.device
@@ -381,7 +382,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
      else:
          _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
  
-@@ -1676,10 +1687,23 @@
+@@ -1676,10 +1688,23 @@
      # Preprocess kernel: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum.
      # For hd=256 dedicated path, dq_accum is None so preprocess only fills dpsum/lse_log2.
      _bwd_preprocess(
@@ -407,7 +408,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
      # num_threads: SM90 derives from BwdConfig.num_wg, SM120 is set to 128 above,
      # SM100/SM110 uses default from function signature (384).
      if arch // 10 not in [9, 12]:
-@@ -1824,6 +1848,7 @@
+@@ -1824,6 +1849,7 @@
              single_k_block,
          )
  
@@ -415,7 +416,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
      if compile_key not in _flash_attn_bwd.compile_cache:
          q_tensor, k_tensor, v_tensor, do_tensor, dq_tensor, dk_tensor, dv_tensor = [
              to_cute_tensor(t) for t in (q, k, v, dout, dq, dk, dv)
-@@ -1915,7 +1940,7 @@
+@@ -1915,7 +1941,7 @@
                      is_causal=causal,
                      is_local=local,
                      qhead_per_kvhead=qhead_per_kvhead,
@@ -424,7 +425,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
                      deterministic=deterministic,
                      cluster_size=cluster_size,
                      use_2cta_instrs=use_2cta_instrs,
-@@ -1956,6 +1981,7 @@
+@@ -1956,6 +1982,7 @@
              sparse_tensors_compile = to_cute_block_sparse_tensors(normalized_block_sparse_tensors)
          dq_accum_tensor = dq_tensor if use_dedicated_hd256_kernel else dq_accum_tensor
  
@@ -432,7 +433,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
          # TODO: check @can_implement
          _flash_attn_bwd.compile_cache[compile_key] = cute.compile(
              fa_bwd_obj,
-@@ -1969,6 +1995,7 @@
+@@ -1969,6 +1996,7 @@
              dk_tensor if not dKV_postprocess else dk_accum_tensor,
              dv_tensor if not dKV_postprocess else dv_accum_tensor,
              softmax_scale,
@@ -440,7 +441,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
              cu_seqlens_q_tensor,
              cu_seqlens_k_tensor,
              seqused_q_tensor,
-@@ -1985,17 +2012,19 @@
+@@ -1985,17 +2013,19 @@
          )
      if not is_fake_mode():
          dq_accum = dq if use_dedicated_hd256_kernel else dq_accum
@@ -464,19 +465,38 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
              cu_seqlens_q,
              cu_seqlens_k,
              seqused_q,
-@@ -2033,9 +2062,10 @@
-         _bwd_postprocess_convert(
-             dq_accum, dq, softmax_scale,
-             cu_seqlens_q, seqused_q,
+@@ -2030,20 +2060,31 @@
+             num_threads_post_dQ = 128
+             num_threads_post_dKV = 128
+ 
+-        _bwd_postprocess_convert(
+-            dq_accum, dq, softmax_scale,
+-            cu_seqlens_q, seqused_q,
 -            arch, dtype, head_dim, m_block_size, num_threads_post_dQ,
-+            arch, torch2cute_dtype_map[_grad_torch_dtype], head_dim, m_block_size, num_threads_post_dQ,
-             AtomLayoutMdQ, dQ_swapAB,
-             use_2cta_instrs=use_2cta_instrs, cluster_size=1,
-+            mscale=fp8_scales[6:7] if _fp8_in else None,
-         )
+-            AtomLayoutMdQ, dQ_swapAB,
+-            use_2cta_instrs=use_2cta_instrs, cluster_size=1,
+-        )
++        _dq_post = dict(
++            arch=arch, dtype=torch2cute_dtype_map[_grad_torch_dtype], hdim=head_dim, block_size=m_block_size,
++            num_threads=num_threads_post_dQ, atom_layout=AtomLayoutMdQ, swap_ab=dQ_swapAB,
++            use_2cta_instrs=use_2cta_instrs, head_dim_rounded=head_dim_rounded, seqlen_q_rounded=seqlen_q_rounded,
++        )
++        _flash_attn_bwd.last_dq_post = _dq_post
++        if return_dq_accum:
++            assert cu_seqlens_q is None and seqused_q is None, "return_dq_accum: fixed-length batches only"
++            dq = dq_accum
++        else:
++            _bwd_postprocess_convert(
++                dq_accum, dq, softmax_scale,
++                cu_seqlens_q, seqused_q,
++                arch, torch2cute_dtype_map[_grad_torch_dtype], head_dim, m_block_size, num_threads_post_dQ,
++                AtomLayoutMdQ, dQ_swapAB,
++                use_2cta_instrs=use_2cta_instrs, cluster_size=1,
++                mscale=fp8_scales[6:7] if _fp8_in else None,
++            )
  
          if dKV_postprocess:
-@@ -2043,7 +2073,7 @@
+             # Postprocess: convert dk_accum from float32 to dk in bf16/fp16
              _bwd_postprocess_convert(
                  dk_accum, dk, softmax_scale,
                  cu_seqlens_k, seqused_k,
@@ -485,7 +505,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
                  AtomLayoutNdKV, dKV_swapAB,
                  cluster_size=cluster_size,
              )
-@@ -2051,7 +2081,7 @@
+@@ -2051,7 +2092,7 @@
              _bwd_postprocess_convert(
                  dv_accum, dv, 1.0,
                  cu_seqlens_k, seqused_k,
@@ -494,9 +514,9 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v3work/flash_attn/cut
                  AtomLayoutNdKV, dKV_swapAB,
                  cluster_size=cluster_size,
              )
-diff -ruN -x __pycache__ base/flash_attn/cute/utils.py v3work/flash_attn/cute/utils.py
---- base/flash_attn/cute/utils.py	2026-12-16 13:23:37.706794963 +0000
-+++ v3work/flash_attn/cute/utils.py	2026-12-16 17:51:25.819871333 +0000
+diff -ruN -x __pycache__ base/flash_attn/cute/utils.py v5work/flash_attn/cute/utils.py
+--- base/flash_attn/cute/utils.py	2026-12-20 15:15:57.404463536 +0000
++++ v5work/flash_attn/cute/utils.py	2026-12-20 15:15:57.649463321 +0000
 @@ -664,14 +664,17 @@
          dst = dst_or_dtype
          assert cute.size(dst.shape) == cute.size(src.shape), "dst and src must have the same size"
