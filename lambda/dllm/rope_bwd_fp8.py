@@ -154,6 +154,100 @@ def _rope_bwd_cast_acc_kernel(
 
 
 @triton.jit
+def _rope_bwd_cast_acc2_kernel(
+    acc_ptr, mscale_ptr, dk_ptr, dv_ptr, cos_ptr, sin_ptr, out_ptr, scale_ptr, amax_ptr, scale_inv_ptr,
+    S, B, H, acc_head_stride, sm_scale,
+    sk_s, sk_b, sk_h, sv_s, sv_b, sv_h,
+    FMAX: tl.constexpr, D: tl.constexpr, R: tl.constexpr,
+):
+    """_rope_bwd_cast_acc_kernel for FA4's SM100 2-CTA dQ accumulator order (BM = D = 128, checked by
+    _acc_layout_is_v2): within a 128 x 128 block, dQ[r, c] sits at
+        (r // 64) * 8192 + (r % 64) * 4 + ((c % 64) // 4) * 512 + (c // 64) * 256 + c % 4,
+    i.e. runs of 4 floats. Each program takes R consecutive rows s of one (b, h), so the accumulator is read in 16-byte
+    vectors that coalesce across rows (the per-element gather of the generic kernel is ~1.6x slower than unfused)."""
+    HALF: tl.constexpr = D // 2
+    G: tl.constexpr = HALF // 4
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    scale = tl.load(scale_ptr)
+    qscale = sm_scale * tl.load(mscale_ptr)
+    if pid == 0:
+        tl.store(scale_inv_ptr, 1.0 / scale)
+    c = tl.arange(0, HALF)
+    g = tl.arange(0, G)
+    j = tl.arange(0, 4)
+    vec = (g[:, None] * 512 + j[None, :])[None, :, :]  # [1, G, 4]
+    a = tl.zeros([], tl.float32)
+    n_sblk = tl.cdiv(S, R)
+    n_tiles = B * H * n_sblk
+    for t in range(pid, n_tiles, nprog):
+        bh = t // n_sblk
+        s = (t % n_sblk) * R + tl.arange(0, R)
+        b = bh // H
+        h = bh % H
+        ok = s < S
+        m = ok[:, None]
+        s64 = s.to(tl.int64)
+        r = s % 128
+        base = bh.to(tl.int64) * acc_head_stride + (s64 // 128) * 16384 + (r // 64) * 8192 + (r % 64) * 4
+        m3 = ok[:, None, None]
+        q1 = tl.reshape(tl.load(acc_ptr + base[:, None, None] + vec, mask=m3, other=0.0), (R, HALF))
+        q2 = tl.reshape(tl.load(acc_ptr + base[:, None, None] + 256 + vec, mask=m3, other=0.0), (R, HALF))
+        q1 = (q1 * qscale).to(tl.bfloat16).to(tl.float32)
+        q2 = (q2 * qscale).to(tl.bfloat16).to(tl.float32)
+        fb = s64[:, None] * D
+        cos1 = tl.load(cos_ptr + fb + c[None, :], mask=m, other=0.0)
+        cos2 = tl.load(cos_ptr + fb + HALF + c[None, :], mask=m, other=0.0)
+        sin1 = tl.load(sin_ptr + fb + c[None, :], mask=m, other=0.0)
+        sin2 = tl.load(sin_ptr + fb + HALF + c[None, :], mask=m, other=0.0)
+        ko = (s64 * sk_s + b * sk_b + h * sk_h)[:, None]
+        vo = (s64 * sv_s + b * sv_b + h * sv_h)[:, None]
+        k1 = tl.load(dk_ptr + ko + c[None, :], mask=m, other=0.0).to(tl.float32)
+        k2 = tl.load(dk_ptr + ko + HALF + c[None, :], mask=m, other=0.0).to(tl.float32)
+        v1 = tl.load(dv_ptr + vo + c[None, :], mask=m, other=0.0).to(tl.float32)
+        v2 = tl.load(dv_ptr + vo + HALF + c[None, :], mask=m, other=0.0).to(tl.float32)
+        gq1 = (q1 * cos1 + q2 * sin2).to(tl.bfloat16).to(tl.float32)
+        gq2 = (q2 * cos2 - q1 * sin1).to(tl.bfloat16).to(tl.float32)
+        gk1 = (k1 * cos1 + k2 * sin2).to(tl.bfloat16).to(tl.float32)
+        gk2 = (k2 * cos2 - k1 * sin1).to(tl.bfloat16).to(tl.float32)
+        mx = tl.maximum(tl.maximum(tl.abs(gq1), tl.abs(gq2)), tl.maximum(tl.abs(gk1), tl.abs(gk2)))
+        mx = tl.maximum(mx, tl.maximum(tl.abs(v1), tl.abs(v2)))
+        a = tl.maximum(a, tl.max(tl.where(m, mx, 0.0)))
+        o = ((s64 * B + b) * H + h)[:, None] * (3 * D)
+        ty = out_ptr.dtype.element_ty
+        tl.store(out_ptr + o + c[None, :], tl.clamp(gq1 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + HALF + c[None, :], tl.clamp(gq2 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + D + c[None, :], tl.clamp(gk1 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + D + HALF + c[None, :], tl.clamp(gk2 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + 2 * D + c[None, :], tl.clamp(v1 * scale, -FMAX, FMAX).to(ty), mask=m)
+        tl.store(out_ptr + o + 2 * D + HALF + c[None, :], tl.clamp(v2 * scale, -FMAX, FMAX).to(ty), mask=m)
+    tl.atomic_max(amax_ptr, a, sem="relaxed")
+
+
+_layout_v2 = {}
+
+
+def _acc_layout_is_v2(perm, BM, D):
+    """True when the derived accumulator order is the one _rope_bwd_cast_acc2_kernel hard-codes."""
+    key = (perm.data_ptr(), BM, D)
+    if key not in _layout_v2:
+        ok = BM == 128 and D == 128
+        if ok:
+            r = torch.arange(128, device=perm.device)[:, None]
+            c = torch.arange(128, device=perm.device)[None, :]
+            f = (r // 64) * 8192 + (r % 64) * 4 + ((c % 64) // 4) * 512 + (c // 64) * 256 + c % 4
+            ok = torch.equal(f.reshape(-1).to(perm.dtype), perm)
+        _layout_v2[key] = ok
+    return _layout_v2[key]
+
+
+# job 44444 (1 B200, S 8192, B 3, H 32): R 2 / 1 warp / 128 per SM = 193 us vs FA4 dQ postprocess 142 + RoPE bwd 168 us;
+# the generic per-element gather (_rope_bwd_cast_acc_kernel, cs52) takes 493 us. v2 is opt-in (cs54) so cs52 stays as measured.
+ACC_CFG = {"R": 2, "num_warps": 1, "progs_per_sm": 128,
+           "v2": __import__("os").environ.get("LLADA_DQ_ACC_V2", "0") == "1"}
+
+
+@triton.jit
 def _dq_from_acc_kernel(acc_ptr, perm_ptr, mscale_ptr, dq_ptr, n_rows, B, H, acc_head_stride, sm_scale,
                         D: tl.constexpr, BM: tl.constexpr, BLOCK_R: tl.constexpr):
     """FA4's dQ postprocess (fp32 accumulator -> bf16 dQ [S, B, H, D] contiguous) for paths that need dQ itself."""
@@ -240,6 +334,20 @@ def rope_bwd_cast_acc(dqa, dk, dv, cos, sin, quantizer, out_shape=None):
     scale_inv = torch.empty(1, dtype=torch.float32, device=dk.device)
     n_rows = S * B * H
     n_sm = torch.cuda.get_device_properties(dk.device).multi_processor_count
+    if ACC_CFG["v2"] and _acc_layout_is_v2(dqa.perm, dqa.BM, D):
+        R = ACC_CFG["R"]
+        grid = (min(B * H * triton.cdiv(S, R), n_sm * ACC_CFG["progs_per_sm"]),)
+        _rope_bwd_cast_acc2_kernel[grid](
+            dqa.acc, dqa.mscale, dk, dv, cos, sin, out, quantizer.scale, quantizer.amax, scale_inv,
+            S, B, H, dqa.acc.stride(1), dqa.sm_scale,
+            dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2),
+            FMAX=fmax, D=D, R=R, num_warps=ACC_CFG["num_warps"],
+        )
+        if out_shape is not None:
+            out = out.view(out_shape)
+        return Float8Tensor(shape=out.shape, dtype=torch.bfloat16, data=out.view(torch.uint8),
+                            fp8_scale_inv=scale_inv, fp8_dtype=quantizer.dtype, requires_grad=False,
+                            data_transpose=None, quantizer=quantizer)
     br = CFG["BLOCK_R"]
     grid = (min(triton.cdiv(n_rows, br), n_sm * CFG["progs_per_sm"]),)
     _rope_bwd_cast_acc_kernel[grid](

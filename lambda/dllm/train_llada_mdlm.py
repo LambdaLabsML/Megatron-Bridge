@@ -219,6 +219,10 @@ _CS52 = {**_CS50, "env": {**_CS50.get("env", {}), "LLADA_DQ_ACCUM_ROPE": "1", "L
 # amax recorded inside the cast kernel; drops the separate amax pass over Q/K/V. Numerics change (stale scale,
 # saturating cast).
 _CS53 = {**_CS52, "env": {**_CS52["env"], "LLADA_QKV_DELAYED": "1"}}
+# cs52 / cs53 with the accumulator read in its native 16-byte runs (rope_bwd_fp8._rope_bwd_cast_acc2_kernel): cs52's
+# per-element gather made the fused kernel slower than the two kernels it replaced (493 vs 310 us); this one is 193 us.
+_CS54 = {**_CS52, "env": {**_CS52["env"], "LLADA_DQ_ACC_V2": "1"}}
+_CS55 = {**_CS53, "env": {**_CS53["env"], "LLADA_DQ_ACC_V2": "1"}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -267,6 +271,8 @@ PRESETS = {
     "cs50_cs48_grad_nan_check_deferred": _CS50,
     "cs52_cs50_cast_trim": _CS52,
     "cs53_cs52_qkv_delayed": _CS53,
+    "cs54_cs52_dq_acc_v2": _CS54,
+    "cs55_cs53_dq_acc_v2": _CS55,
 }
 
 
