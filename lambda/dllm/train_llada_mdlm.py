@@ -227,6 +227,9 @@ _CS55 = {**_CS53, "env": {**_CS53["env"], "LLADA_DQ_ACC_V2": "1"}}
 # GEMM's FP8 E5M2 grad cast done in that kernel too (resid_grad_fold.py + rmsnorm_bwd_fused.py); cs58 without the cast.
 _CS57 = {**_CS54, "resid_grad_fold": True}
 _CS58 = {**_CS57, "env": {**_CS57["env"], "LLADA_RESID_GRAD_CAST": "0"}}
+# cs54 with TE's RMSNorm forward -> FP8 (linear_qkv's norm and the MLP's) replaced by a pipelined Triton kernel with the
+# same math (rmsnorm_fwd_fp8.py; 52 vs 88 us standalone).
+_CS59 = {**_CS54, "rmsnorm_fwd_fp8": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -279,6 +282,7 @@ PRESETS = {
     "cs55_cs53_dq_acc_v2": _CS55,
     "cs57_cs54_resid_grad_fold": _CS57,
     "cs58_cs57_no_cast": _CS58,
+    "cs59_cs54_rmsnorm_fwd_fp8": _CS59,
 }
 
 
@@ -452,6 +456,10 @@ def main() -> None:
             import resid_grad_fold  # lambda/dllm/resid_grad_fold.py; hooks residual_fwd_add's fused GEMM + add
 
             resid_grad_fold.install()
+    if preset.get("rmsnorm_fwd_fp8"):
+        import rmsnorm_fwd_fp8  # lambda/dllm/rmsnorm_fwd_fp8.py
+
+        rmsnorm_fwd_fp8.install()
     if os.environ.get("LLADA_STEP_PROBE"):
         import step_probe  # lambda/dllm/step_probe.py (measurement only)
 
