@@ -230,6 +230,8 @@ _CS58 = {**_CS57, "env": {**_CS57["env"], "LLADA_RESID_GRAD_CAST": "0"}}
 # cs54 with TE's RMSNorm forward -> FP8 (linear_qkv's norm and the MLP's) replaced by a pipelined Triton kernel with the
 # same math (rmsnorm_fwd_fp8.py; 52 vs 88 us standalone).
 _CS59 = {**_CS54, "rmsnorm_fwd_fp8": True}
+# cs58 (fold, no cast) + cs59 (Triton RMSNorm forward -> FP8): the two winners of the 2026-12-20 A/Bs stacked.
+_CS60 = {**_CS58, "rmsnorm_fwd_fp8": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -283,6 +285,7 @@ PRESETS = {
     "cs57_cs54_resid_grad_fold": _CS57,
     "cs58_cs57_no_cast": _CS58,
     "cs59_cs54_rmsnorm_fwd_fp8": _CS59,
+    "cs60_cs58_cs59": _CS60,
 }
 
 
