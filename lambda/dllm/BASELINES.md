@@ -805,6 +805,53 @@ scale from the layer's amax history and records the new amax in the same kernel,
 17.38 vs 17.20-17.25 at iteration 7) and iteration-1 loss differs (12.57529 vs 12.57606). Iteration-10 loss is within
 noise (11.7996). Needs a longer loss comparison before it can count.
 
+## llada-v1-resid-grad-fold / llada-v1-rmsnorm-fwd-fp8 (2026-12-21) - RMSNorm backward with the residual-gradient add, Triton RMSNorm forward -> FP8 (cs58, cs59, cs60)
+
+- cs57 / cs58 (`resid_grad_fold.py`, `rmsnorm_bwd_fused.py`): cs46 folds the forward residual add into the O-proj /
+  fc2 GEMMs; in backward that residual gradient was still added to the next norm's dx by a separate 93 us BF16 add.
+  `AddExtraInput`'s backward now parks the gradient and a persistent Triton RMSNorm backward (software-pipelined,
+  159 us vs TE 112 + add 93, job 44467) adds it in-kernel, in the same order and rounding as before (bf16 dx, then
+  fp32 add, bf16). 32-40 of 100M values differ by 1 ULP; dgamma rel 1e-4. cs57 also does the producer GEMM's E5M2
+  grad cast in that kernel (2015 of 2048 folds per step); it is no faster than cs58, so cs58 (no cast) is the one used.
+- cs59 (`rmsnorm_fwd_fp8.py`): TE's `rmsnorm_fwd` with a Float8Quantizer output -> one persistent Triton kernel
+  (norm, amax, saturated cast, rstd): 52 vs 88 us (job 44478); 47 of 100M FP8 bytes differ, amax / scale_inv equal.
+- cs60 = cs58 + cs59.
+- cs56 (amax of dO inside FA4's backward preprocess, `LLADA_DO_AMAX_PRE=1`, FA4 build v6): bit-exact, 84.7 -> 44.4 us
+  in isolation, but neutral end to end (34,883 / 34,806 vs 34,868 / 34,839); not kept.
+
+4x B200, GBS 516, 10 iterations, median of iterations 5-10, cs54 run alongside each batch:
+
+| run | jobs | step s | data tok/s/GPU | TF/GPU (performed FLOPs) |
+|---|---|---|---|---|
+| cs54 | 44471, 44474, 44482, 44506, 44508 | 30.36 / 30.30 / 30.25 / 30.22 / 30.28 | 34,803 / 34,871 / 34,932 / 34,964 / 34,905 | 1936.1 / 1939.9 / 1943.3 / 1945.0 / 1941.8 |
+| cs57 = cs54 + fold with cast | 44472, 44475 | 30.15 / 30.17 | 35,049 / 35,032 | 1949.8 / 1948.9 |
+| cs58 = cs54 + fold | 44473, 44476 | 30.15 / 30.12 | 35,054 / 35,083 | 1950.1 / 1951.7 |
+| cs59 = cs54 + Triton norm forward | 44481, 44483 | 30.19 / 30.20 | 35,005 / 34,992 | 1947.3 / 1946.6 |
+| **cs60 = cs58 + cs59** | 44505, 44507 | **30.01 / 30.00** | **35,216 / 35,224** | **1959.0 / 1959.5** |
+
+cs60 vs cs54 in the same batch: +0.8% (35,220 vs 34,935). Over 200 iterations (job 44509): 35,188 tok/s/GPU,
+1956.9 TF/GPU, vs cs54's 34,922 / 1942.1 (44458).
+
+200-iteration loss, mean gap vs cs54 job 44458 per 20-iteration window, with a second cs54 run (44544, same preset,
+same code) as the noise floor. Runs first differ at iteration 3 (non-deterministic atomics), and in the iteration
+80-200 range, where grad norms swing between 70 and 120, small differences grow:
+
+| iterations | cs54 repeat (44544) | cs60 (44509) | cs55 (44459) |
+|---|---|---|---|
+| 1-60 | <= 0.01% | <= 0.01% | <= 0.01% |
+| 61-80 | +0.29% | -0.01% | +0.08% |
+| 81-100 | +1.48% | +0.71% | +0.49% |
+| 101-120 | +1.90% | +0.95% | +0.49% |
+| 121-140 | +1.80% | +0.42% | +0.79% |
+| 141-160 | +1.62% | +0.11% | +1.12% |
+| 161-180 | +1.21% | -0.05% | +1.56% |
+| 181-200 | +1.45% | +0.22% | +1.93% |
+| loss at iteration 200 | 4.8629 (cs54: 4.8043) | 4.8173 | 4.8925 |
+
+cs60 stays inside the cs54-vs-cs54 spread at every window: loss not compromised. The same data shows cs55's
+200-iteration gap is also within that spread, so its earlier rejection on loss drift is not supported by this test
+(its grad norm is still higher from iteration 1, a real numerics change); cs55 remains undecided, not adopted.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -837,7 +884,8 @@ the same number of optimizer updates to reach a given loss. TF/GPU only tracks i
 | cs46 + residual add folded into the O-proj / fc2 forward GEMMs (on cs44, not cs45) | 44137 | 516 | 30.64 | 34,492 | 2.40x | 1927.4 (performed FLOPs) |
 | cs48 = cs45 + cs46 | 44153 | 516 | 30.45 | 34,701 | 2.42x | 1930.4 (performed FLOPs) |
 | cs50 = cs48 + gradient NaN/Inf check without host syncs | 44165 | 516 | 30.35 | 34,824 | 2.43x | 1937.3 (performed FLOPs) |
-| **cs54 = cs50 + dQ accumulator into the RoPE backward, fewer scale launches (all optimizations stacked)** | 44448 | 516 | 30.24 | **34,948** | **2.43x** | 1944.1 (performed FLOPs) |
+| cs54 = cs50 + dQ accumulator into the RoPE backward, fewer scale launches | 44448 | 516 | 30.24 | 34,948 | 2.43x | 1944.1 (performed FLOPs) |
+| **cs60 = cs54 + residual-gradient add in the RMSNorm backward, Triton RMSNorm forward -> FP8 (all optimizations stacked)** | 44507 | 516 | 30.00 | **35,224** | **2.45x** | 1959.5 (performed FLOPs) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
