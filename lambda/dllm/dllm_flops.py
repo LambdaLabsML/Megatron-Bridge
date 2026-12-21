@@ -120,6 +120,7 @@ def main():
     if not steady:
         print("no steady-state iterations parsed"); return
     ms = statistics.median(r[1] for r in steady)
+    cor_full = cor  # full model: every position through every layer (what p0/p9 performed)
     if a.masked_logits:
         frac = statistics.mean(fracs[r[0]] for r in steady if r[0] in fracs)
         cor_m = flops_per_sample(s, proc, pairs, logit_frac=frac, last_mlp_frac=frac if masked_last else 1.0,
@@ -139,7 +140,9 @@ def main():
         data_tok = a.gbs * n / (ms / 1000) / a.ngpu
         print(f"data tokens/s/GPU       {data_tok:,.0f}   (seq {n} per sample)")
         print(f"processed tokens/s/GPU  {data_tok*proc/n:,.0f}   ({proc} per sample)")
-        print(f"MFU (corrected) vs BF16 dense 2.25 PF: {100*own/2250:.2f} %  |  vs FP8/MXFP8 dense 4.5 PF: {100*own/4500:.2f} %")
+        full = a.gbs * cor_full / (ms / 1000) / a.ngpu / 1e12
+        print(f"full-model TFLOP/s/GPU  {full:.1f}   (every position through every layer, as p0/p9 run it; headline)")
+        print(f"MFU vs FP8 dense 4.5 PF: full model {100*full/4500:.2f} %  |  performed {100*own/4500:.2f} %")
 
 
 if __name__ == "__main__":

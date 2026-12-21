@@ -858,34 +858,41 @@ It is the wall-clock training speed: every preset runs the same LLaDA objective 
 the same number of optimizer updates to reach a given loss. TF/GPU only tracks it while FLOPs/step stay fixed
 (true for p0-cs11; cs13 removes FLOPs, so its TF/GPU barely moves while tokens/s rises 3%).
 
-| run | job | GBS | step s | data tok/s/GPU | vs p0 | corrected TF/GPU |
-|---|---|---|---|---|---|---|
-| p0 baseline (TP4, MXFP8) | 43279 | 512 | 73.02 | 14,360 | 1.00x | 831.0 |
-| p9 best config-only (MXFP8) | 43303 | 512 | 38.00 | 27,594 | 1.92x | 1596.9 |
-| cs3 FP8 current scaling | 43341 | 512 | 37.78 | 27,755 | 1.93x | 1606.2 |
-| cs4 MBS 4 | 43359 | 512 | 37.57 | 27,910 | 1.94x | 1615.2 |
-| cs6 MBS 3 | 43370 | 516 | 37.96 | 27,839 | 1.94x | 1611.2 |
-| cs7 + TE op-fuser MLP | 43371 | 516 | 37.07 | 28,507 | 1.99x | 1649.7 |
-| cs9 + fused QKV RoPE | 43378 | 516 | 36.93 | 28,615 | 1.99x | 1655.7 |
-| cs10 + Triton RoPE+FP8 | 43392 | 516 | 36.18 | 29,209 | 2.03x | 1690.2 |
-| cs11 + local attention amax | 43408 | 516 | 35.72 | 29,585 | 2.06x | 1712.1 |
-| cs13 + masked logits | 43452 | 516 | 34.65 | 30,498 | 2.12x | 1717.8 (masked-logit count) |
-| cs14 + FP8 LM head | 43453 | 516 | 34.14 | 30,955 | 2.16x | 1743.7 (masked-logit count) |
-| cs18 + single-pass FA4 FP8 attention backward | 43480 | 516 | 33.62 | 31,432 | 2.19x | 1770.4 (masked-logit count) |
-| cs21 + delayed scaling for linears (amax history 16) | 43500 | 516 | 32.35 | 32,662 | 2.27x | 1839.6 (masked-logit count) |
-| cs22 + Triton SwiGLU/dSwiGLU + FP8 cast | 43511 | 516 | 32.23 | 32,785 | 2.28x | 1846.8 (masked-logit count) |
-| cs23 + amax(dS) on every 8th attention backward | 43521 | 516 | 32.02 | 33,002 | 2.30x | 1858.9 (masked-logit count) |
-| cs33 + fused RoPE backward + dQKV FP8 cast | 43862 | 516 | 31.45 | 33,599 | 2.34x | 1892.6 (masked-logit count) |
-| cs37 + fc1 GEMM with SwiGLU + FP8 cast epilogue (and cs35 LM head current scaling) | 44030 | 516 | 31.29 | 33,768 | 2.35x | 1902.1 (masked-logit count) |
-| cs39 + fc2 dgrad GEMM with dSwiGLU + FP8 cast epilogue | 44099 | 516 | 30.95 | 34,145 | 2.38x | 1923.3 (masked-logit count) |
-| cs43 + CE-side LM-head padding, embedding without layout copy / dense wgrad | 44110 | 516 | 30.84 | 34,261 | 2.39x | 1929.9 (masked-logit count) |
-| cs44 + last layer's MLP / final norm / LM head on masked rows only | 44108 | 516 | 30.65 | 34,478 | 2.40x | 1926.6 (performed FLOPs) |
-| cs45 + last layer's attention queries / O-proj / residual on masked rows only | 44145 | 516 | 30.55 | 34,595 | 2.41x | 1924.5 (performed FLOPs) |
-| cs46 + residual add folded into the O-proj / fc2 forward GEMMs (on cs44, not cs45) | 44137 | 516 | 30.64 | 34,492 | 2.40x | 1927.4 (performed FLOPs) |
-| cs48 = cs45 + cs46 | 44153 | 516 | 30.45 | 34,701 | 2.42x | 1930.4 (performed FLOPs) |
-| cs50 = cs48 + gradient NaN/Inf check without host syncs | 44165 | 516 | 30.35 | 34,824 | 2.43x | 1937.3 (performed FLOPs) |
-| cs54 = cs50 + dQ accumulator into the RoPE backward, fewer scale launches | 44448 | 516 | 30.24 | 34,948 | 2.43x | 1944.1 (performed FLOPs) |
-| **cs60 = cs54 + residual-gradient add in the RMSNorm backward, Triton RMSNorm forward -> FP8 (all optimizations stacked)** | 44507 | 516 | 30.00 | **35,224** | **2.45x** | 1959.5 (performed FLOPs) |
+Full-model TF/GPU counts every position through every layer, which is what p0-cs11 performed: 4.7406e14 FLOPs
+per sample (5.787e10 per token, bidirectional attention), so it is tokens/s x 5.787e10 and moves with tokens/s.
+It is the headline number: running the LM head / CE and the last layer only at masked positions (cs13, cs44,
+cs45) is an optimization of the stack, and full-model TF/GPU credits it the way tokens/s does. Performed TF/GPU is
+the matmul work actually executed (lower from cs13 on). MFU is reported against FP8 dense peak (4.5 PF/GPU), the
+precision the GEMMs run in. Both counts are matmul FLOPs only (norms, softmax, casts, optimizer excluded).
+
+| run | job | GBS | step s | data tok/s/GPU | vs p0 | full-model TF/GPU | MFU vs FP8 4.5 PF | performed TF/GPU |
+|---|---|---|---|---|---|---|---|---|
+| p0 baseline (TP4, MXFP8) | 43279 | 512 | 73.02 | 14,360 | 1.00x | 831.0 | 18.5% | 831.0 |
+| p9 best config-only (MXFP8) | 43303 | 512 | 38.00 | 27,594 | 1.92x | 1596.8 | 35.5% | 1596.9 |
+| cs3 FP8 current scaling | 43341 | 512 | 37.78 | 27,755 | 1.93x | 1606.1 | 35.7% | 1606.2 |
+| cs4 MBS 4 | 43359 | 512 | 37.57 | 27,910 | 1.94x | 1615.1 | 35.9% | 1615.2 |
+| cs6 MBS 3 | 43370 | 516 | 37.96 | 27,839 | 1.94x | 1611.0 | 35.8% | 1611.2 |
+| cs7 + TE op-fuser MLP | 43371 | 516 | 37.07 | 28,507 | 1.99x | 1649.7 | 36.7% | 1649.7 |
+| cs9 + fused QKV RoPE | 43378 | 516 | 36.93 | 28,615 | 1.99x | 1655.9 | 36.8% | 1655.7 |
+| cs10 + Triton RoPE+FP8 | 43392 | 516 | 36.18 | 29,209 | 2.03x | 1690.3 | 37.6% | 1690.2 |
+| cs11 + local attention amax | 43408 | 516 | 35.72 | 29,585 | 2.06x | 1712.0 | 38.0% | 1712.1 |
+| cs13 + masked logits | 43452 | 516 | 34.65 | 30,498 | 2.12x | 1764.9 | 39.2% | 1717.8 (masked-logit count) |
+| cs14 + FP8 LM head | 43453 | 516 | 34.14 | 30,955 | 2.16x | 1791.3 | 39.8% | 1743.7 (masked-logit count) |
+| cs18 + single-pass FA4 FP8 attention backward | 43480 | 516 | 33.62 | 31,432 | 2.19x | 1818.9 | 40.4% | 1770.4 (masked-logit count) |
+| cs21 + delayed scaling for linears (amax history 16) | 43500 | 516 | 32.35 | 32,662 | 2.27x | 1890.1 | 42.0% | 1839.6 (masked-logit count) |
+| cs22 + Triton SwiGLU/dSwiGLU + FP8 cast | 43511 | 516 | 32.23 | 32,785 | 2.28x | 1897.2 | 42.2% | 1846.8 (masked-logit count) |
+| cs23 + amax(dS) on every 8th attention backward | 43521 | 516 | 32.02 | 33,002 | 2.30x | 1909.8 | 42.4% | 1858.9 (masked-logit count) |
+| cs33 + fused RoPE backward + dQKV FP8 cast | 43862 | 516 | 31.45 | 33,599 | 2.34x | 1944.3 | 43.2% | 1892.6 (masked-logit count) |
+| cs37 + fc1 GEMM with SwiGLU + FP8 cast epilogue (and cs35 LM head current scaling) | 44030 | 516 | 31.29 | 33,768 | 2.35x | 1954.1 | 43.4% | 1902.1 (masked-logit count) |
+| cs39 + fc2 dgrad GEMM with dSwiGLU + FP8 cast epilogue | 44099 | 516 | 30.95 | 34,145 | 2.38x | 1975.9 | 43.9% | 1923.3 (masked-logit count) |
+| cs43 + CE-side LM-head padding, embedding without layout copy / dense wgrad | 44110 | 516 | 30.84 | 34,261 | 2.39x | 1982.6 | 44.1% | 1929.9 (masked-logit count) |
+| cs44 + last layer's MLP / final norm / LM head on masked rows only | 44108 | 516 | 30.65 | 34,478 | 2.40x | 1995.2 | 44.3% | 1926.6 (performed FLOPs) |
+| cs45 + last layer's attention queries / O-proj / residual on masked rows only | 44145 | 516 | 30.55 | 34,595 | 2.41x | 2002.0 | 44.5% | 1924.5 (performed FLOPs) |
+| cs46 + residual add folded into the O-proj / fc2 forward GEMMs (on cs44, not cs45) | 44137 | 516 | 30.64 | 34,492 | 2.40x | 1996.0 | 44.4% | 1927.4 (performed FLOPs) |
+| cs48 = cs45 + cs46 | 44153 | 516 | 30.45 | 34,701 | 2.42x | 2008.1 | 44.6% | 1930.4 (performed FLOPs) |
+| cs50 = cs48 + gradient NaN/Inf check without host syncs | 44165 | 516 | 30.35 | 34,824 | 2.43x | 2015.2 | 44.8% | 1937.3 (performed FLOPs) |
+| cs54 = cs50 + dQ accumulator into the RoPE backward, fewer scale launches | 44448 | 516 | 30.24 | 34,948 | 2.43x | 2022.4 | 44.9% | 1944.1 (performed FLOPs) |
+| **cs60 = cs54 + residual-gradient add in the RMSNorm backward, Triton RMSNorm forward -> FP8 (all optimizations stacked)** | 44507 | 516 | 30.00 | **35,224** | **2.45x** | **2038.4** | **45.3%** | 1959.5 (performed FLOPs) |
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
