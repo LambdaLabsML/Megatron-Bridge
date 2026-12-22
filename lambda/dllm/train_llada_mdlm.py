@@ -232,6 +232,9 @@ _CS58 = {**_CS57, "env": {**_CS57["env"], "LLADA_RESID_GRAD_CAST": "0"}}
 _CS59 = {**_CS54, "rmsnorm_fwd_fp8": True}
 # cs58 (fold, no cast) + cs59 (Triton RMSNorm forward -> FP8): the two winners of the 2026-12-20 A/Bs stacked.
 _CS60 = {**_CS58, "rmsnorm_fwd_fp8": True}
+# cs60 with the LM-head cross entropy writing the logit gradient directly in FP8 E5M2 (ce_fp8.py): replaces TE's CE
+# forward / backward and the gradient's separate amax + cast passes; same scale, ~3e-7 of FP8 bytes differ.
+_CS65 = {**_CS60, "ce_fp8": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -286,6 +289,7 @@ PRESETS = {
     "cs58_cs57_no_cast": _CS58,
     "cs59_cs54_rmsnorm_fwd_fp8": _CS59,
     "cs60_cs58_cs59": _CS60,
+    "cs65_cs60_ce_fp8": _CS65,
 }
 
 
@@ -479,6 +483,10 @@ def main() -> None:
         import last_layer_masked  # lambda/dllm/last_layer_masked.py
 
         last_layer_masked.install()
+    if preset.get("ce_fp8"):
+        import ce_fp8  # lambda/dllm/ce_fp8.py
+
+        ce_fp8.install()
     if preset.get("embed_ids_t"):
         import embed_fast  # lambda/dllm/embed_fast.py
 
