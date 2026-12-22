@@ -852,6 +852,58 @@ cs60 stays inside the cs54-vs-cs54 spread at every window: loss not compromised.
 200-iteration gap is also within that spread, so its earlier rejection on loss drift is not supported by this test
 (its grad norm is still higher from iteration 1, a real numerics change); cs55 remains undecided, not adopted.
 
+## llada-v1-redundancy-stack (2026-12-22) - FP8 CE gradient, sync-free masked-row selection, fast scan, masked-token load balance (cs62-cs67)
+
+From an nsys profile of cs60 (job 45038, rank 0, step 30.27 s): GEMMs ~52% of the step at 2.7-3.0 PF/s, FA4
+backward 27%, cuDNN forward 11%, RoPE 2.5%, 544 ms idle of which ~328 ms is rank 0 waiting at the gradient sync for
+the slowest rank (masked rows per rank and step range 470k-583k). Redundant-token work is nearly exhausted: layer-1
+[MASK] rows are identical (~0.13% of the step), the last layer's Q projection on unmasked rows ~0.02%.
+
+- cs62 (`last_layer_attn_masked.FAST_SCAN`): the last layer's masked-row rank came from a single-block
+  `tensor_kernel_scan_outer_dim` (1.56 ms per micro-batch); a cumsum along the contiguous dim gives the same indices.
+- cs63 (`sync_free_select.py`): masked-row count copied to pinned host memory asynchronously, flat indices by
+  cumsum-scatter instead of `nonzero`, labels / CE by index_select / index_copy_, loss NaN check deferred (cs50 style);
+  removes ~1.4 ms of host syncs per micro-batch.
+- cs64 (`mask_balance.py`): each step all ranks draw the step's noise levels t from one shared generator, sort them
+  and snake-deal them to the DP ranks, so each rank's masked-token total is near equal (step-1 sums 3.23-3.27 vs
+  2.89-3.78). The t values are the same i.i.d. uniform draws, only assigned differently; per-token mask draws stay on
+  the rank's generator. Masks differ from cs60, so losses differ from iteration 1.
+- cs65 (`ce_fp8.py`): Triton cross entropy for the LM head (under its per-tensor current scaling) that writes the
+  logit gradient directly as an E5M2 Float8Tensor with TE's scale: fwd stats, amax and the FP8 gradient in 3 kernels
+  instead of TE's CE + amax + cast. 632 of 2.14e9 FP8 bytes differ, scale identical, loss diff 1.9e-6; 2.69 vs
+  5.13 ms per micro-batch (jobs 45103, 45113).
+- cs67 = cs65 + cs62 + cs63; cs66 = cs67 + cs64.
+
+Alone, cs62-cs64 are within noise (A/B jobs 45104-45112: cs60 35,335 / 35,327, cs62 35,316 / 35,319, cs63
+35,358 / 35,337, cs64 35,320 / 35,379 tok/s/GPU): on power-capped GPUs, removing idle or low-power time lets the
+other kernels clock down less, so little of it shows. Stacked, they shorten the step-end wait (A/B jobs
+45148-45156, run in rotation, median of iterations 5-10; the node ran ~0.7% slower than the day before, so compare
+within the batch):
+
+| run | jobs | step s | data tok/s/GPU | full-model TF/GPU | MFU vs FP8 | vs cs60 |
+|---|---|---|---|---|---|---|
+| cs60 | 45148, 45152, 45156 | 30.12 / 30.12 / 30.13 | 35,087 / 35,085 / 35,070 | 2030.5 / 2030.3 / 2029.5 | 45.1% | - |
+| cs65 | 45149, 45153 | 30.08 / 30.07 | 35,131 / 35,140 | 2033.0 / 2033.5 | 45.2% | +0.15% |
+| cs67 | 45150, 45154 | 30.00 / 30.03 | 35,230 / 35,192 | 2038.7 / 2036.5 | 45.3% | +0.35% |
+| **cs66** | 45151, 45155 | **29.97 / 29.98** | **35,257 / 35,254** | **2040.3 / 2040.1** | **45.3%** | **+0.49%** |
+
+100-iteration loss (launched with train_iters=200 and stopped at 100, so the LR schedule and data match), mean gap
+vs cs54 job 44458 per window:
+
+| iterations | cs54 repeat 44544 | cs54 repeat 44663 | cs60 44509 | cs67 45182 | cs66 45183 |
+|---|---|---|---|---|---|
+| 1-60 | -0.00% | -0.00% | +0.00% | +0.01% | -0.07% |
+| 61-80 | +0.29% | -0.01% | -0.01% | -0.04% | -0.55% |
+| 81-100 | +1.48% | +0.39% | +0.71% | +0.04% | -0.15% |
+| loss at iteration 100 (cs54: 8.5430) | 8.7071 | 8.5826 | 8.6297 | 8.5710 | 8.5869 |
+
+Both inside the cs54-vs-cs54 spread: loss not compromised. cs66 is the new best.
+
+cs61 (`llada-v1-fp8-grad-reduce`, not pushed): FP8 (E4M3, block-128) gradient reduce-scatter as all-to-all + FP32
+sum: 327 us vs NCCL BF16's 136 us per 40M-element bucket, with 5x the error; not adopted. cs55 (delayed scaling
+for Q/K/V, 3 vs 3 runs at 100 iterations): loss inside the cs54 spread but late mean +0.6% (~1 SE) and grad norm
++0.6-1.5% in all three; not adopted.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -892,7 +944,10 @@ precision the GEMMs run in. Both counts are matmul FLOPs only (norms, softmax, c
 | cs48 = cs45 + cs46 | 44153 | 516 | 30.45 | 34,701 | 2.42x | 2008.1 | 44.6% | 1930.4 (performed FLOPs) |
 | cs50 = cs48 + gradient NaN/Inf check without host syncs | 44165 | 516 | 30.35 | 34,824 | 2.43x | 2015.2 | 44.8% | 1937.3 (performed FLOPs) |
 | cs54 = cs50 + dQ accumulator into the RoPE backward, fewer scale launches | 44448 | 516 | 30.24 | 34,948 | 2.43x | 2022.4 | 44.9% | 1944.1 (performed FLOPs) |
-| **cs60 = cs54 + residual-gradient add in the RMSNorm backward, Triton RMSNorm forward -> FP8 (all optimizations stacked)** | 44507 | 516 | 30.00 | **35,224** | **2.45x** | **2038.4** | **45.3%** | 1959.5 (performed FLOPs) |
+| cs60 = cs54 + residual-gradient add in the RMSNorm backward, Triton RMSNorm forward -> FP8 | 44507 | 516 | 30.00 | 35,224 | 2.45x | 2038.4 | 45.3% | 1959.5 (performed FLOPs) |
+| **cs66 = cs60 + FP8 CE gradient, sync-free masked-row selection, fast scan, masked-token load balance (all optimizations stacked)** | 45151 | 516 | 29.97 | **35,257** | **2.46x** | **2040.3** | **45.3%** | 1959.8 (performed FLOPs) |
+
+cs66 was measured on a day the node ran ~0.7% slower (cs60 35,081 in the same batch); scaled to cs60's 44507 run it would be ~35,395 tok/s/GPU, 2048 full-model TF/GPU.
 
 Llama 3 8B reference: 29,521 tok/s/GPU at 1,519 TF/GPU, i.e. 5.15e10 FLOPs per token (causal attention, GQA,
 FFN 14336, vocab 128256). LLaDA does 5.79e10 per token (bidirectional attention; 5.63e10 with masked logits),
