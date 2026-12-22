@@ -33,7 +33,8 @@ import triton.language as tl
 E5M2_MAX = 57344.0
 FLT_MAX = 3.4028234663852886e38
 # test_ce_fp8.py job 45103 (n 16896): 2.71 ms for fwd + amax + FP8 bwd vs TE chain 5.13 ms
-CFG = {"fwd": dict(BLOCK=2048, num_warps=4, STAGES=1), "bwd": dict(BLOCK=2048, num_warps=4, STAGES=1)}
+# split sweep (job 45113): fwd 2048 / 2 warps, bwd 4096 / 8 warps (2.66-2.69 ms; differences ~2%)
+CFG = {"fwd": dict(BLOCK=2048, num_warps=2, STAGES=1), "bwd": dict(BLOCK=4096, num_warps=8, STAGES=1)}
 stats = {"calls": 0}
 
 
