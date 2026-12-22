@@ -24,6 +24,7 @@ import torch
 
 stats = {"gathered": 0}
 FAST_SCAN = False  # cs62: set by the preset ("fast_scan")
+INDEX_FN = None  # set by sync_free_select.install()
 _state = {"active": False}
 
 
@@ -70,7 +71,10 @@ def install() -> None:
         zero = torch.zeros(1, dtype=torch.int32, device=dev)
         cu_q = torch.cat([zero, n_b.cumsum(0, dtype=torch.int32)])
         cu_kv = torch.arange(B + 1, dtype=torch.int32, device=dev) * S
-        flat_sel = sel.reshape(-1).nonzero().squeeze(1)  # (s, b) order; the one host sync (as cs44's gather)
+        if INDEX_FN is not None:  # cs63 (sync_free_select.py): count read early, indices built without nonzero
+            flat_sel = INDEX_FN(sel)
+        else:
+            flat_sel = sel.reshape(-1).nonzero().squeeze(1)  # (s, b) order; the one host sync (as cs44's gather)
         n = flat_sel.numel()
         # row of each masked position in the reordered q. cumsum along dim 0 of the [S, B] mask runs as one thread
         # block over S (1.56 ms per micro-batch); FAST_SCAN does the same integer scan along the contiguous dim.

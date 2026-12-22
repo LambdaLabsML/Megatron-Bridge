@@ -28,6 +28,15 @@ import os
 import torch
 
 _state = {"flag": None, "norms": [], "calls": 0}
+MODE = None  # install()'s mode
+_deferred = []  # (what, device bool) from defer_flag, reported by verify()
+
+
+def defer_flag(bad, what):
+    """OR a device NaN/Inf flag into the per-step deferred check (mode "deferred" only)."""
+    assert MODE == "deferred", MODE
+    _state["flag"] = bad if _state["flag"] is None else _state["flag"] | bad
+    _deferred.append((what, bad))
 
 
 def _install_injector():
@@ -57,6 +66,8 @@ def _install_injector():
 
 def install(mode) -> None:
     assert mode in (None, "off", "deferred"), mode
+    global MODE
+    MODE = mode
     _install_injector()
     if mode is None:
         return
@@ -89,7 +100,13 @@ def install(mode) -> None:
             return
         norms = _state["norms"]
         _state["flag"], _state["norms"] = None, []
+        deferred = list(_deferred)
+        _deferred.clear()
         if flag.item():  # the one host sync per step
+            losses = sum(1 for _, b in deferred if b.item())
+            if losses:
+                raise RuntimeError(f"Rank {torch.distributed.get_rank()}: found NaN/Inf in MDLM loss in {losses} "
+                                   f"micro-batch(es) this step (deferred check; no weight was updated)")
             bad = [(i, v.item()) for i, v in norms if not torch.isfinite(v)]
             raise RuntimeError(
                 f"Rank {torch.distributed.get_rank()}: found NaN/Inf in local grad norm for bucket(s) {bad} "
