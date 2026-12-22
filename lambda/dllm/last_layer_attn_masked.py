@@ -23,6 +23,7 @@ Same computation for every row the loss reads; the dropped rows' results were di
 import torch
 
 stats = {"gathered": 0}
+FAST_SCAN = False  # cs62: set by the preset ("fast_scan")
 _state = {"active": False}
 
 
@@ -71,7 +72,15 @@ def install() -> None:
         cu_kv = torch.arange(B + 1, dtype=torch.int32, device=dev) * S
         flat_sel = sel.reshape(-1).nonzero().squeeze(1)  # (s, b) order; the one host sync (as cs44's gather)
         n = flat_sel.numel()
-        jrank = (sel.cumsum(0) - 1).reshape(-1)  # row of each masked position in the reordered q
+        # row of each masked position in the reordered q. cumsum along dim 0 of the [S, B] mask runs as one thread
+        # block over S (1.56 ms per micro-batch); FAST_SCAN does the same integer scan along the contiguous dim.
+        if FAST_SCAN:
+            jrank = (sel.t().contiguous().cumsum(1) - 1).t().reshape(-1)
+            if stats["gathered"] == 0:  # first call: check against the original scan
+                assert torch.equal(jrank, (sel.cumsum(0) - 1).reshape(-1)), "fast scan mismatch"
+                print("[last_layer_attn_masked] fast scan matches cumsum(0)", flush=True)
+        else:
+            jrank = (sel.cumsum(0) - 1).reshape(-1)
         o_idx = jrank.index_select(0, flat_sel) * B + flat_sel % B
         _state.update(active=True, S=S, B=B, cu_q=cu_q, cu_kv=cu_kv, flat_sel=flat_sel, o_idx=o_idx, n=n,
                       pad=-n % 16)

@@ -235,6 +235,8 @@ _CS60 = {**_CS58, "rmsnorm_fwd_fp8": True}
 # cs60 with the LM-head cross entropy writing the logit gradient directly in FP8 E5M2 (ce_fp8.py): replaces TE's CE
 # forward / backward and the gradient's separate amax + cast passes; same scale, ~3e-7 of FP8 bytes differ.
 _CS65 = {**_CS60, "ce_fp8": True}
+# cs60 with the last layer's masked-row rank computed by a cumsum along the contiguous dim (exact; llada-v1-scan-fix).
+_CS62 = {**_CS60, "fast_scan": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -290,6 +292,7 @@ PRESETS = {
     "cs59_cs54_rmsnorm_fwd_fp8": _CS59,
     "cs60_cs58_cs59": _CS60,
     "cs65_cs60_ce_fp8": _CS65,
+    "cs62_cs60_fast_scan": _CS62,
 }
 
 
@@ -479,6 +482,7 @@ def main() -> None:
         import last_layer_attn_masked  # lambda/dllm/last_layer_attn_masked.py; installs last_layer_masked too
 
         last_layer_attn_masked.install()
+        last_layer_attn_masked.FAST_SCAN = bool(preset.get("fast_scan"))
     elif preset.get("masked_last_layer"):
         import last_layer_masked  # lambda/dllm/last_layer_masked.py
 
