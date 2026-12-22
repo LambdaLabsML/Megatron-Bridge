@@ -239,6 +239,9 @@ _CS65 = {**_CS60, "ce_fp8": True}
 _CS62 = {**_CS60, "fast_scan": True}
 # cs60 without per-micro-batch host syncs around the masked rows and loss (sync_free_select.py; same values).
 _CS63 = {**_CS60, "sync_free_select": True}
+# cs60 with the step's per-sequence noise levels drawn globally and snake-dealt to the DP ranks so masked-token work
+# is balanced across ranks (mask_balance.py; same batch distribution, not bit-identical).
+_CS64 = {**_CS60, "mask_balance": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -296,6 +299,7 @@ PRESETS = {
     "cs65_cs60_ce_fp8": _CS65,
     "cs62_cs60_fast_scan": _CS62,
     "cs63_cs60_sync_free_select": _CS63,
+    "cs64_cs60_mask_balance": _CS64,
 }
 
 
@@ -498,6 +502,10 @@ def main() -> None:
         import sync_free_select  # lambda/dllm/sync_free_select.py; after grad_nan_check and last_layer_attn_masked
 
         sync_free_select.install()
+    if preset.get("mask_balance"):
+        import mask_balance  # lambda/dllm/mask_balance.py
+
+        mask_balance.install()
     if preset.get("embed_ids_t"):
         import embed_fast  # lambda/dllm/embed_fast.py
 
