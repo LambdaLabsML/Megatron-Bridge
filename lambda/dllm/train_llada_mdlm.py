@@ -246,6 +246,9 @@ _CS64 = {**_CS60, "mask_balance": True}
 _CS66 = {**_CS65, "fast_scan": True, "sync_free_select": True, "mask_balance": True}
 # cs66 without the mask balance (cs64 changes the random masks; the others keep cs60's numerics or ~3e-7 of FP8 bytes).
 _CS67 = {**_CS65, "fast_scan": True, "sync_free_select": True}
+# cs66 with FA4's dQ partial sums reduce-added in bf16 instead of fp32 (FA4 build fp8bwd_v7, FA4_DQ_BF16=1): halves
+# the backward's L2 reduce traffic; ~1% extra relative dQ error under the FP8 backward's own ~7%. Numerics change.
+_CS68 = {**_CS66, "env": {**_CS66["env"], "FA4_DQ_BF16": "1"}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -306,6 +309,7 @@ PRESETS = {
     "cs64_cs60_mask_balance": _CS64,
     "cs66_cs65_cs62_cs63_cs64": _CS66,
     "cs67_cs65_cs62_cs63": _CS67,
+    "cs68_cs66_dq_bf16": _CS68,
 }
 
 

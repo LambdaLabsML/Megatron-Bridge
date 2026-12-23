@@ -1,6 +1,36 @@
-diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_postprocess.py v5work/flash_attn/cute/flash_bwd_postprocess.py
---- base/flash_attn/cute/flash_bwd_postprocess.py	2026-12-20 15:15:57.396463543 +0000
-+++ v5work/flash_attn/cute/flash_bwd_postprocess.py	2026-12-20 15:15:57.647463322 +0000
+diff -ruN -x __pycache__ base/flash_attn/cute/copy_utils.py v8work/flash_attn/cute/copy_utils.py
+--- base/flash_attn/cute/copy_utils.py	2026-12-22 23:39:29.424320005 +0000
++++ v8work/flash_attn/cute/copy_utils.py	2026-12-22 23:39:29.694319387 +0000
+@@ -288,6 +288,26 @@
+     )
+ 
+ 
++def cpasync_reduce_bulk_add_bf16(
++    smem_ptr: cute.Pointer,
++    gmem_ptr: cute.Pointer,
++    store_bytes: int | Int32,
++    *,
++    loc=None,
++    ip=None,
++):
++    smem_ptr_i32 = smem_ptr.toint(loc=loc, ip=ip).ir_value()
++    llvm.inline_asm(
++        None,
++        [gmem_ptr.llvm_ptr, smem_ptr_i32, Int32(store_bytes).ir_value()],
++        "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.bf16 [$0], [$1], $2;",
++        "l,r,r",
++        has_side_effects=True,
++        is_align_stack=False,
++        asm_dialect=llvm.AsmDialect.AD_ATT,
++    )
++
++
+ def cpasync_bulk_get_copy_fn(
+     src_tensor: cute.Tensor,
+     dst_tensor: cute.Tensor,
+diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_postprocess.py v8work/flash_attn/cute/flash_bwd_postprocess.py
+--- base/flash_attn/cute/flash_bwd_postprocess.py	2026-12-22 23:39:29.409320039 +0000
++++ v8work/flash_attn/cute/flash_bwd_postprocess.py	2026-12-22 23:39:29.664319456 +0000
 @@ -215,6 +215,7 @@
          scale: cutlass.Float32,
          mCuSeqlensQ: Optional[cute.Tensor],
@@ -34,10 +64,15 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_postprocess.py v5work/fl
          # ///////////////////////////////////////////////////////////////////////////////
          # Get shared memory buffer
          # ///////////////////////////////////////////////////////////////////////////////
-diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_attn/cute/flash_bwd_sm100.py
---- base/flash_attn/cute/flash_bwd_sm100.py	2026-12-20 15:15:57.395463544 +0000
-+++ v5work/flash_attn/cute/flash_bwd_sm100.py	2026-12-20 15:15:57.829463162 +0000
-@@ -37,6 +37,25 @@
+diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v8work/flash_attn/cute/flash_bwd_sm100.py
+--- base/flash_attn/cute/flash_bwd_sm100.py	2026-12-22 23:39:29.408320042 +0000
++++ v8work/flash_attn/cute/flash_bwd_sm100.py	2026-12-22 23:39:29.706319360 +0000
+@@ -1,3 +1,4 @@
++import os
+ # Copyright (c) 2025, Ted Zadouri, Markus Hoehnerbach, Jay Shah, Tri Dao.
+ import math
+ from typing import Callable, Optional
+@@ -37,6 +38,25 @@
  from flash_attn.cute.softmax import apply_score_mod_inner, apply_score_mod_bwd_inner
  from flash_attn.cute.block_sparsity import BlockSparseTensors
  from flash_attn.cute.utils import AuxData
@@ -63,10 +98,11 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
  from flash_attn.cute.block_sparse_utils import (
      get_total_q_block_count_bwd,
      get_block_sparse_iteration_info_bwd,
-@@ -237,6 +256,11 @@
+@@ -237,6 +257,12 @@
      def _setup_attributes(self):
          self.Q_stage = 1 if self.use_2cta_instrs else 2
          self.dO_stage = 1
++        self.exp_f16x2 = os.environ.get("FA4_EXP_F16X2", "0") == "1"  # P = exp2 two-at-a-time in f16 (one MUFU op)
 +        self.ds_amax_on = getattr(self, "fp8_ds_amax", True)  # FP8: dS amax scan on this compile (cs23 skips 7/8)
 +        if self.q_dtype.width == 8:  # FP8 only: FA4_BWD_{Q,DO}_STAGE env overrides (cs19 sets dO_stage 2)
 +            import os as _os
@@ -75,7 +111,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
          self.single_stage = 1
          # LSE_stage = Q_stage and dPsum_stage = dO_stage
          self.sdKVaccum_stage = 2
-@@ -383,12 +407,15 @@
+@@ -383,12 +409,15 @@
              self.Q_stage,
          )
          # dQ = dS @ K
@@ -97,7 +133,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
          self.sdS_layout = cute.slice_(sdS_layout, (None, None, None, 0))
          sKt_layout = sm100_utils_basic.make_smem_layout_b(
              self.tiled_mma_dQ,
-@@ -453,6 +480,7 @@
+@@ -453,6 +482,7 @@
          mdK: cute.Tensor,
          mdV: cute.Tensor,
          softmax_scale: Float32,
@@ -105,7 +141,16 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
          mCuSeqlensQ: Optional[cute.Tensor] = None,
          mCuSeqlensK: Optional[cute.Tensor] = None,
          mSeqUsedQ: Optional[cute.Tensor] = None,
-@@ -757,8 +785,12 @@
+@@ -696,7 +726,7 @@
+         }
+         self.tma_copy_bytes["LSE"] = self.tile_m * Float32.width // 8
+         self.tma_copy_bytes["dPsum"] = self.tile_m * Float32.width // 8
+-        self.tma_copy_bytes["dQ"] = self.tile_m * self.dQ_reduce_ncol * Float32.width // 8
++        self.tma_copy_bytes["dQ"] = self.tile_m * self.dQ_reduce_ncol * self.dqaccum_dtype.width // 8
+         self.tma_copy_bytes["dKacc"] = self.tile_n * self.dK_reduce_ncol * Float32.width // 8
+         self.tma_copy_bytes["dS"] = cute.size_in_bytes(self.ds_dtype, self.sdS_layout)
+         self.tma_copy_bytes["sdS_xchg"] = self.tma_copy_bytes["dS"] // 2  # Half of dS for exchange
+@@ -757,8 +787,12 @@
          assert sdV_bytes <= sdO_alloc_bytes, "sdV doesn't fit in sdO storage allocation"
          assert sdK_bytes <= sQ_alloc_bytes, "sdK doesn't fit in sQ storage allocation"
          # 2-CTA: sdV reuses sV, sdK reuses sK
@@ -120,7 +165,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
          if const_expr(self.use_2cta_instrs):
              assert sdV_bytes <= sV_bytes, "sdV doesn't fit in sV storage allocation (2-CTA)"
              assert sdK_bytes <= sK_bytes, "sdK doesn't fit in sK storage allocation (2-CTA)"
-@@ -803,11 +835,11 @@
+@@ -803,11 +837,11 @@
                      self.buffer_align_bytes,
                  ]
                  sK: cute.struct.Align[
@@ -134,7 +179,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
                      self.buffer_align_bytes,
                  ]
                  sdO: cute.struct.Align[
-@@ -874,11 +906,11 @@
+@@ -874,11 +908,11 @@
                      self.buffer_align_bytes,
                  ]
                  sK: cute.struct.Align[
@@ -148,7 +193,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
                      self.buffer_align_bytes,
                  ]
                  sdO: cute.struct.Align[
-@@ -996,6 +1028,7 @@
+@@ -996,6 +1030,7 @@
              tiled_copy_r2s_dKV,
              softmax_scale,
              softmax_scale_log2,
@@ -156,7 +201,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
              window_size_left,
              window_size_right,
              tile_sched_params,
-@@ -1079,6 +1112,7 @@
+@@ -1079,6 +1114,7 @@
          tiled_copy_r2s_dKV: cute.TiledCopy,
          softmax_scale: cutlass.Float32,
          softmax_scale_log2: cutlass.Float32,
@@ -164,7 +209,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
          window_size_left: Optional[Int32],
          window_size_right: Optional[Int32],
          tile_sched_params: ParamsBase,
-@@ -1585,6 +1619,7 @@
+@@ -1585,6 +1621,7 @@
                  dQaccum_empty_mbar_ptr,
                  softmax_scale,
                  softmax_scale_log2,
@@ -172,7 +217,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
                  block_info,
                  SeqlenInfoCls,
                  AttentionMaskCls,
-@@ -2906,6 +2941,7 @@
+@@ -2906,6 +2943,7 @@
          dQaccum_empty_mbar_ptr: cute.Pointer,
          softmax_scale: cutlass.Float32,
          softmax_scale_log2: cutlass.Float32,
@@ -180,7 +225,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
          block_info: BlockInfo,
          SeqlenInfoCls: Callable,
          AttentionMaskCls: Callable,
-@@ -2969,7 +3005,7 @@
+@@ -2969,7 +3007,7 @@
              tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), Float32
          )
          tmem_store_atom = cute.make_copy_atom(
@@ -189,7 +234,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
          )
  
          # tmem -> rmem
-@@ -2995,9 +3031,12 @@
+@@ -2995,9 +3033,12 @@
          thr_copy_r2s = cute.make_tiled_copy_D(copy_atom_r2s, thr_copy_t2r).get_slice(tidx)
  
          # We assume the swizzle (i.e. layout.inner) stays the same
@@ -205,7 +250,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
          sdS_layout = cute.slice_(sdS_epi_layout.outer, (None, None, 0))  # ((8,16), (64,2))
          # Need to group into 1 mode to be compatible w thr_copy_r2s
          sdS_layout = cute.make_layout((sdS_layout.shape,), stride=(sdS_layout.stride,))
-@@ -3032,6 +3071,18 @@
+@@ -3032,6 +3073,18 @@
              cutlass.pipeline.PipelineUserType.Consumer, self.dO_stage
          )
  
@@ -224,7 +269,23 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
          tile_scheduler = TileSchedulerCls()
          work_tile = tile_scheduler.initial_work_tile_info()
          while work_tile.is_valid_tile:
-@@ -3265,10 +3316,11 @@
+@@ -3207,8 +3260,13 @@
+                             (softmax_scale_log2, softmax_scale_log2),
+                             (-lse_pair[0], -lse_pair[1]),
+                         )
+-                        tSrS_cur[2 * v] = cute.math.exp2(tSrS_cur[2 * v], fastmath=True)
+-                        tSrS_cur[2 * v + 1] = cute.math.exp2(tSrS_cur[2 * v + 1], fastmath=True)
++                        if const_expr(self.exp_f16x2):
++                            tSrS_cur[2 * v], tSrS_cur[2 * v + 1] = utils.ex2_f16x2(
++                                tSrS_cur[2 * v], tSrS_cur[2 * v + 1]
++                            )
++                        else:
++                            tSrS_cur[2 * v] = cute.math.exp2(tSrS_cur[2 * v], fastmath=True)
++                            tSrS_cur[2 * v + 1] = cute.math.exp2(tSrS_cur[2 * v + 1], fastmath=True)
+                     utils.cvt_f16(tSrS_cur, tSrP_r2t[None, stage, 0, 0])
+                     if const_expr(stage == 0):
+                         cute.arch.fence_view_async_tmem_load()
+@@ -3265,10 +3323,11 @@
                                  utils.shuffle_sync(tSrdPsum, offset=2 * v),
                                  utils.shuffle_sync(tSrdPsum, offset=2 * v + 1),
                              )
@@ -240,7 +301,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
                          )
                          tdPrdP_cur[2 * v], tdPrdP_cur[2 * v + 1] = cute.arch.mul_packed_f32x2(
                              (tSrS_cur[2 * v], tSrS_cur[2 * v + 1]),
-@@ -3303,6 +3355,9 @@
+@@ -3303,6 +3362,9 @@
                              kv_idx = tScS_idx_cur[i][0]
                              tdPrdP_cur[i] = 0.0 if kv_idx >= seqlen.seqlen_k else tdPrdP_cur[i]
  
@@ -250,7 +311,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
                      tdPrdS_cvt = cute.make_fragment_like(tdPrdP_cur, self.ds_dtype)
                      utils.cvt_f16(tdPrdP_cur, tdPrdS_cvt)
                      if const_expr(stage == 0):
-@@ -3421,7 +3476,7 @@
+@@ -3421,7 +3483,7 @@
                          thr_copy_r2s_dKV,
                          pipeline_dKV,
                          consumer_state_dKV,
@@ -259,7 +320,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
                          int(NamedBarrierBwdSm100.EpilogueWG1),  # barrier_id
                          mdV_semaphore,
                          "V",
-@@ -3441,7 +3496,7 @@
+@@ -3441,7 +3503,7 @@
                          thr_copy_r2s_dKV,
                          pipeline_dKV,
                          consumer_state_dKV,
@@ -268,7 +329,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
                          int(NamedBarrierBwdSm100.EpilogueWG1),  # barrier_id
                          mdK_semaphore,
                          "K",
-@@ -3506,6 +3561,12 @@
+@@ -3506,6 +3568,12 @@
              tile_scheduler.advance_to_next_work()
              work_tile = tile_scheduler.get_current_work()
  
@@ -281,9 +342,58 @@ diff -ruN -x __pycache__ base/flash_attn/cute/flash_bwd_sm100.py v5work/flash_at
      @cute.jit
      def _dq_semaphore_lock_value(
          self,
-diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cute/interface.py
---- base/flash_attn/cute/interface.py	2026-12-20 15:15:57.417463524 +0000
-+++ v5work/flash_attn/cute/interface.py	2026-12-20 15:15:57.601463363 +0000
+@@ -3600,8 +3668,9 @@
+             expected_reduce_stages * cta_rank_in_cluster if const_expr(self.use_2cta_instrs) else 0
+         )
+ 
++        # bf16 accumulator (FA4_DQ_BF16): same 4-element runs as fp32, so the accumulator's element order is unchanged
+         thr_copy_dQaccum_r2s = copy_utils.tiled_copy_1d(
+-            self.dqaccum_dtype, num_reduce_threads, num_copy_elems=128 // self.dqaccum_dtype.width
++            self.dqaccum_dtype, num_reduce_threads, num_copy_elems=128 // Float32.width
+         ).get_slice(tidx)
+         tdQsdQ = thr_copy_dQaccum_r2s.partition_D(sdQaccum)
+ 
+@@ -3740,7 +3809,12 @@
+                     smem_idx = dQ_tma_store_producer_state.index
+                     tdQsdQ_r2s = tdQsdQ[None, None, smem_idx]
+                     tdQrdQ_r2s = cute.make_tensor(tdQrdQ[None, stage].iterator, tdQsdQ_r2s.shape)
+-                    cute.copy(thr_copy_dQaccum_r2s, tdQrdQ_r2s, tdQsdQ_r2s)
++                    if const_expr(self.dqaccum_dtype == Float32):
++                        cute.copy(thr_copy_dQaccum_r2s, tdQrdQ_r2s, tdQsdQ_r2s)
++                    else:
++                        tdQrdQ_cvt = cute.make_rmem_tensor(tdQsdQ_r2s.shape, self.dqaccum_dtype)
++                        tdQrdQ_cvt.store(tdQrdQ_r2s.load().to(self.dqaccum_dtype))
++                        cute.copy(thr_copy_dQaccum_r2s, tdQrdQ_cvt, tdQsdQ_r2s)
+                     # Fence and barrier to make sure shared memory store is visible to TMA store
+                     cute.arch.fence_view_async_shared()
+                     # semaphore acquire
+@@ -3767,11 +3841,18 @@
+                     # Copy from shared memory to global memory
+                     if is_tma_warp and not m_block_oob_upper:
+                         with cute.arch.elect_one():
+-                            copy_utils.cpasync_reduce_bulk_add_f32(
+-                                sdQaccum[None, smem_idx].iterator,
+-                                gdQaccum_cur[None, stage + stage_offset].iterator,
+-                                self.tma_copy_bytes["dQ"] // 1,
+-                            )
++                            if const_expr(self.dqaccum_dtype == Float32):
++                                copy_utils.cpasync_reduce_bulk_add_f32(
++                                    sdQaccum[None, smem_idx].iterator,
++                                    gdQaccum_cur[None, stage + stage_offset].iterator,
++                                    self.tma_copy_bytes["dQ"] // 1,
++                                )
++                            else:
++                                copy_utils.cpasync_reduce_bulk_add_bf16(
++                                    sdQaccum[None, smem_idx].iterator,
++                                    gdQaccum_cur[None, stage + stage_offset].iterator,
++                                    self.tma_copy_bytes["dQ"] // 1,
++                                )
+                         cute.arch.cp_async_bulk_commit_group()
+                         cute.arch.cp_async_bulk_wait_group(self.sdQaccum_stage - 1, read=read_flag)
+                     elif is_tma_warp:
+diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v8work/flash_attn/cute/interface.py
+--- base/flash_attn/cute/interface.py	2026-12-22 23:39:29.449319948 +0000
++++ v8work/flash_attn/cute/interface.py	2026-12-22 23:39:29.680319419 +0000
 @@ -1259,7 +1259,7 @@
  def _compile_bwd_postprocess(
      dtype, hdim, block_size, num_threads, atom_layout, swap_ab,
@@ -357,7 +467,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
      for t in [cu_seqlens_q, cu_seqlens_k]:
          if t is not None:
              assert t.dtype == torch.int32, "cu_seqlens_q, cu_seqlens_k must be int32"
-@@ -1567,20 +1579,20 @@
+@@ -1567,25 +1579,26 @@
              raise NotImplementedError("Custom user-provided score_mod is not supported on SM8x architectures.")
  
      device = q.device
@@ -382,12 +492,27 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
      else:
          _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
  
-@@ -1676,10 +1688,23 @@
+     head_dim_rounded = (head_dim + 32 - 1) // 32 * 32
+ 
++    _dq_bf16 = os.environ.get("FA4_DQ_BF16", "0") == "1" and cu_seqlens_q is None and not use_dedicated_hd256_kernel
+     if cu_seqlens_q is None:
+         dq_accum = (
+             None
+@@ -1594,7 +1607,7 @@
+                 batch_size,
+                 num_head,
+                 seqlen_q_rounded * head_dim_rounded,
+-                dtype=torch.float32,
++                dtype=torch.bfloat16 if _dq_bf16 else torch.float32,
+                 device=device,
+             )
+         )
+@@ -1676,10 +1689,23 @@
      # Preprocess kernel: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum.
      # For hd=256 dedicated path, dq_accum is None so preprocess only fills dpsum/lse_log2.
      _bwd_preprocess(
 -        out, dout, dpsum, lse, lse_log2, dq_accum,
-+        out, dout_bf16 if _fp8_in else dout, dpsum, lse, lse_log2, dq_accum,
++        out, dout_bf16 if _fp8_in else dout, dpsum, lse, lse_log2, None if _dq_bf16 else dq_accum,
          cu_seqlens_q, seqused_q, dlse,
 -        dtype, head_dim, head_dim_v, m_block_size,
 +        torch2cute_dtype_map[_grad_torch_dtype], head_dim, head_dim_v, m_block_size,
@@ -408,15 +533,17 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
      # num_threads: SM90 derives from BwdConfig.num_wg, SM120 is set to 128 above,
      # SM100/SM110 uses default from function signature (384).
      if arch // 10 not in [9, 12]:
-@@ -1824,6 +1849,7 @@
+@@ -1824,6 +1850,9 @@
              single_k_block,
          )
  
-+    compile_key = compile_key + (bool(fp8_ds_amax),)
++    if _dq_bf16:
++        dq_accum.zero_()  # FA4's preprocess zeroes only fp32 accumulators
++    compile_key = compile_key + (bool(fp8_ds_amax), _dq_bf16, os.environ.get("FA4_EXP_F16X2", "0") == "1")
      if compile_key not in _flash_attn_bwd.compile_cache:
          q_tensor, k_tensor, v_tensor, do_tensor, dq_tensor, dk_tensor, dv_tensor = [
              to_cute_tensor(t) for t in (q, k, v, dout, dq, dk, dv)
-@@ -1915,7 +1941,7 @@
+@@ -1915,7 +1944,7 @@
                      is_causal=causal,
                      is_local=local,
                      qhead_per_kvhead=qhead_per_kvhead,
@@ -425,7 +552,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
                      deterministic=deterministic,
                      cluster_size=cluster_size,
                      use_2cta_instrs=use_2cta_instrs,
-@@ -1956,6 +1982,7 @@
+@@ -1956,6 +1985,7 @@
              sparse_tensors_compile = to_cute_block_sparse_tensors(normalized_block_sparse_tensors)
          dq_accum_tensor = dq_tensor if use_dedicated_hd256_kernel else dq_accum_tensor
  
@@ -433,7 +560,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
          # TODO: check @can_implement
          _flash_attn_bwd.compile_cache[compile_key] = cute.compile(
              fa_bwd_obj,
-@@ -1969,6 +1996,7 @@
+@@ -1969,6 +1999,7 @@
              dk_tensor if not dKV_postprocess else dk_accum_tensor,
              dv_tensor if not dKV_postprocess else dv_accum_tensor,
              softmax_scale,
@@ -441,7 +568,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
              cu_seqlens_q_tensor,
              cu_seqlens_k_tensor,
              seqused_q_tensor,
-@@ -1985,17 +2013,19 @@
+@@ -1985,17 +2016,19 @@
          )
      if not is_fake_mode():
          dq_accum = dq if use_dedicated_hd256_kernel else dq_accum
@@ -465,7 +592,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
              cu_seqlens_q,
              cu_seqlens_k,
              seqused_q,
-@@ -2030,20 +2060,31 @@
+@@ -2030,20 +2063,31 @@
              num_threads_post_dQ = 128
              num_threads_post_dKV = 128
  
@@ -487,7 +614,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
 +            dq = dq_accum
 +        else:
 +            _bwd_postprocess_convert(
-+                dq_accum, dq, softmax_scale,
++                dq_accum.float() if _dq_bf16 else dq_accum, dq, softmax_scale,
 +                cu_seqlens_q, seqused_q,
 +                arch, torch2cute_dtype_map[_grad_torch_dtype], head_dim, m_block_size, num_threads_post_dQ,
 +                AtomLayoutMdQ, dQ_swapAB,
@@ -505,7 +632,7 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
                  AtomLayoutNdKV, dKV_swapAB,
                  cluster_size=cluster_size,
              )
-@@ -2051,7 +2092,7 @@
+@@ -2051,7 +2095,7 @@
              _bwd_postprocess_convert(
                  dv_accum, dv, 1.0,
                  cu_seqlens_k, seqused_k,
@@ -514,9 +641,9 @@ diff -ruN -x __pycache__ base/flash_attn/cute/interface.py v5work/flash_attn/cut
                  AtomLayoutNdKV, dKV_swapAB,
                  cluster_size=cluster_size,
              )
-diff -ruN -x __pycache__ base/flash_attn/cute/utils.py v5work/flash_attn/cute/utils.py
---- base/flash_attn/cute/utils.py	2026-12-20 15:15:57.404463536 +0000
-+++ v5work/flash_attn/cute/utils.py	2026-12-20 15:15:57.649463321 +0000
+diff -ruN -x __pycache__ base/flash_attn/cute/utils.py v8work/flash_attn/cute/utils.py
+--- base/flash_attn/cute/utils.py	2026-12-22 23:39:29.428319996 +0000
++++ v8work/flash_attn/cute/utils.py	2026-12-22 23:39:29.717319335 +0000
 @@ -664,14 +664,17 @@
          dst = dst_or_dtype
          assert cute.size(dst.shape) == cute.size(src.shape), "dst and src must have the same size"
@@ -542,3 +669,35 @@ diff -ruN -x __pycache__ base/flash_attn/cute/utils.py v5work/flash_attn/cute/ut
  
  
  @dsl_user_op
+@@ -778,6 +781,31 @@
+ 
+ 
+ @dsl_user_op
++def ex2_f16x2(x: Float32, y: Float32, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
++    """(2^x, 2^y) with one packed MUFU op: round x, y to f16, ex2.approx.f16x2, widen back to f32 (FA4_EXP_F16X2)."""
++    out_f32x2 = llvm.inline_asm(
++        llvm.StructType.get_literal([T.f32(), T.f32()]),
++        [Float32(x).ir_value(loc=loc, ip=ip), Float32(y, loc=loc, ip=ip).ir_value()],
++        "{\n\t"
++        ".reg .b32 h;\n\t"
++        ".reg .b16 lo, hi;\n\t"
++        "cvt.rn.f16x2.f32 h, $3, $2;\n\t"
++        "ex2.approx.f16x2 h, h;\n\t"
++        "mov.b32 {lo, hi}, h;\n\t"
++        "cvt.f32.f16 $0, lo;\n\t"
++        "cvt.f32.f16 $1, hi;\n\t"
++        "}\n",
++        "=f,=f,f,f",
++        has_side_effects=False,
++        is_align_stack=False,
++        asm_dialect=llvm.AsmDialect.AD_ATT,
++    )
++    out0 = Float32(llvm.extractvalue(T.f32(), out_f32x2, [0], loc=loc, ip=ip))
++    out1 = Float32(llvm.extractvalue(T.f32(), out_f32x2, [1], loc=loc, ip=ip))
++    return out0, out1
++
++
++@dsl_user_op
+ def e2e_asm2(x: Float32, y: Float32, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
+     out_f32x2 = llvm.inline_asm(
+         llvm.StructType.get_literal([T.f32(), T.f32()]),

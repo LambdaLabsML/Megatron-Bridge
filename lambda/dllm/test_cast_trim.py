@@ -61,8 +61,9 @@ scales = torch.cat([qd * kd, c * vd * dod / 256, sm * qd / c, dod / 256, torch.z
 acc, dk, dv = fai._flash_attn_bwd(q8, k8, v8, out, do8, lse.clone(), softmax_scale=sm, dout_bf16=dout,
                                   fp8_scales=scales, p_shift=8.0, return_dq_accum=True)[:3]
 post = fai._flash_attn_bwd.last_dq_post
+print(f"dQ accumulator dtype {acc.dtype}", flush=True)
 dq_ref = torch.empty(B, S, H, D, device=dev, dtype=torch.bfloat16)
-fai._bwd_postprocess_convert(acc, dq_ref, sm, None, None, post["arch"], post["dtype"], D, post["block_size"],
+fai._bwd_postprocess_convert(acc.float() if acc.dtype != torch.float32 else acc, dq_ref, sm, None, None, post["arch"], post["dtype"], D, post["block_size"],
                              post["num_threads"], post["atom_layout"], post["swap_ab"],
                              use_2cta_instrs=post["use_2cta_instrs"], cluster_size=1, mscale=scales[6:7])
 perm, BM = fa4_fp8_bwd._dq_perm(fai, dev)

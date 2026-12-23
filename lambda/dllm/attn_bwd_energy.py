@@ -85,6 +85,8 @@ flops_bwd = 2.5 * 4 * B * H * S * S * D
 
 
 _extra = {"fp8_ds_amax": False} if os.getenv("DS_AMAX", "1") == "0" else {}  # needs the p8h2 build
+if os.getenv("RET_ACC", "0") == "1":  # v5+: skip the dQ postprocess (as training does since cs54)
+    _extra["return_dq_accum"] = True
 
 
 def bwd():
@@ -104,7 +106,8 @@ if os.getenv("GEMM", "0") == "1":
 
 if os.getenv("CHECK", "1") == "1":
     ref = fai._flash_attn_bwd(q, k, v, out, dout, lse, softmax_scale=scale)[:3]
-    got = bwd()[:3]
+    got = fai._flash_attn_bwd(q8, k8, v8, out, do8, lse.clone(), softmax_scale=scale, dout_bf16=dout,
+                              fp8_scales=scales, p_shift=P_SHIFT)[:3]
     errs = [((a.float() - r.float()).norm() / r.float().norm()).item() for a, r in zip(got, ref)]
     print(f"CHECK dq/dk/dv rel err vs FA4 BF16 bwd: {errs[0]:.3e} {errs[1]:.3e} {errs[2]:.3e}  finite "
           f"{all(bool(torch.isfinite(g).all()) for g in got)}", flush=True)
