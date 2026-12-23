@@ -953,6 +953,54 @@ repeat lands mid-band (+0.68%). Mean of the two (+1.2%) is within the cs54-vs-cs
 cs68 is the new best. To run it: `setup_fa4_fp8_bwd.sh <dir>` and `EXTRA_PYTHONPATH=<dir>`; the preset sets
 `FA4_DQ_BF16=1`.
 
+## llada-v1-bwd-ex2-emu (2026-12-23) - part of the FA4 backward's exp2 on the FMA pipe (cs69)
+
+FA4's forward already computes part of its exp2 with a degree-3 polynomial on the FMA pipe instead of the MUFU
+unit; the backward (P recompute, one exp2 per score) used MUFU only. `fa4_fp8_bwd.patch` (now reproduces FA4
+build `fp8bwd_v9` = v8 + this switch, default off) adds env `FA4_BWD_EX2_EMU=N`: every N-th exp2 pair goes through
+`utils.ex2_emulation_2`. Preset cs69_cs68_bwd_ex2_emu4 = cs68 + `FA4_BWD_EX2_EMU=4`.
+
+Isolated backward (attn_bwd_energy.py via probe_runner.py, job 45382, N=400, all with FA4_DQ_BF16=1):
+
+| exp2 pairs on FMA | ms/call | J/call | dQ / dK / dV rel err vs BF16 FA4 bwd |
+|---|---|---|---|
+| none (cs68) | 5.554 / 5.568 | 5.653 / 5.417 | 6.830e-2 / 6.684e-2 / 5.484e-2 |
+| every 8th | 5.472 | 5.436 | same |
+| every 4th | 5.474 / 5.478 | 5.387 / 5.439 | same |
+| every 2nd | 5.664 | 5.700 | same |
+| all | 6.211 | 6.150 | same |
+
+Every 4th/8th: ~1.5% less time, ~2% less energy (energy repeats are noisy, +-4%), errors identical to 4 digits.
+More emulation loses (the FMA pipe also carries the softmax / dS math).
+
+Forward re-check by energy (attn_fwd_energy.py via fwd_emu_runner.py, job 45383, 1-CTA FA4 FP8, N=1000): cuDNN
+1.945 / 1.900 J, FA4 default 1.881 / 1.885 J, emulation freq 0 / 32 / 16 / 10 / 8 / 4: 1.924 / 1.961 / 1.888 /
+2.033 / 1.979 / 2.063 J. No split beats cuDNN beyond noise; forward stays cuDNN. (The probe's O-vs-SDPA check is
+mis-scaled: FA4 was called with unit descales; not needed since nothing was adopted.)
+
+4-layer smoke 45386: iteration 10 loss 12.36290 (cs68 12.36293). A/B (4xB200 node-002, GBS 516, MBS 3, seq 8192,
+jobs 45387-45392 alternating, FA4 build v9 for both):
+
+| run | jobs | step s | data tok/s/GPU | full-model TF/GPU | MFU vs FP8 | performed TF/GPU |
+|---|---|---|---|---|---|---|
+| cs68 | 45387, 45389, 45391 | 29.68 / 29.65 / 29.61 | 35,606 / 35,636 / 35,691 | 2060.4 / 2062.2 / 2065.4 | 45.8-45.9% | 1979.5-1984.3 |
+| **cs69** | 45388, 45390, 45392 | **29.51 / 29.40 / 29.43** | **35,812 / 35,942 / 35,905** | **2072.4 / 2079.9 / 2077.8** | **46.1-46.2%** | 1991.0-1998.2 |
+
+Mean +0.68% tokens/s (35,886 vs 35,644); every cs69 run beats every cs68 run.
+
+Loss (job 45457, train_iters=200; ran to 200), mean gap vs cs54 job 44458:
+
+| iterations | cs54 repeat 44544 | cs68 45287 | cs68 repeat 45333 | cs69 45457 |
+|---|---|---|---|---|
+| 1-60 | -0.00% | -0.06% | -0.07% | -0.06% |
+| 61-80 | +0.29% | +0.47% | -0.47% | -0.44% |
+| 81-100 | +1.47% | +1.79% | +0.68% | -0.41% |
+| 101-150 | +1.83% | - | - | -1.09% |
+| 151-200 | +1.37% | - | - | -0.51% |
+| loss at iteration 100 / 200 (cs54: 8.5430 / -) | 8.7071 / 4.8629 | 8.7663 / - | 8.7105 / - | 8.5562 / 4.7931 |
+
+Inside the cs54-vs-cs54 spread through 200 iterations: loss not compromised. cs69 is the new best.
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -995,7 +1043,8 @@ precision the GEMMs run in. Both counts are matmul FLOPs only (norms, softmax, c
 | cs54 = cs50 + dQ accumulator into the RoPE backward, fewer scale launches | 44448 | 516 | 30.24 | 34,948 | 2.43x | 2022.4 | 44.9% | 1944.1 (performed FLOPs) |
 | cs60 = cs54 + residual-gradient add in the RMSNorm backward, Triton RMSNorm forward -> FP8 | 44507 | 516 | 30.00 | 35,224 | 2.45x | 2038.4 | 45.3% | 1959.5 (performed FLOPs) |
 | cs66 = cs60 + FP8 CE gradient, sync-free masked-row selection, fast scan, masked-token load balance | 45151 | 516 | 29.97 | 35,257 | 2.46x | 2040.3 | 45.3% | 1959.8 (performed FLOPs) |
-| **cs68 = cs66 + FA4 FP8 backward dQ partial sums reduce-added in bf16** | 45230 | 516 | 29.63 | **35,666** | **2.48x** | **2063.9** | **45.9%** | 1982.7 (performed FLOPs) |
+| cs68 = cs66 + FA4 FP8 backward dQ partial sums reduce-added in bf16 | 45230 | 516 | 29.63 | 35,666 | 2.48x | 2063.9 | 45.9% | 1982.7 (performed FLOPs) |
+| **cs69 = cs68 + every 4th exp2 pair of the FA4 backward on the FMA pipe** | 45392 | 516 | 29.43 | **35,905** | **2.50x** | **2077.8** | **46.2%** | 1996.2 (performed FLOPs) |
 
 cs66 was measured on a day the node ran ~0.7% slower (cs60 35,081 in the same batch); scaled to cs60's 44507 run it would be ~35,395 tok/s/GPU, 2048 full-model TF/GPU.
 

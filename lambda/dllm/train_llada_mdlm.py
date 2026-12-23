@@ -249,6 +249,9 @@ _CS67 = {**_CS65, "fast_scan": True, "sync_free_select": True}
 # cs66 with FA4's dQ partial sums reduce-added in bf16 instead of fp32 (FA4 build fp8bwd_v7, FA4_DQ_BF16=1): halves
 # the backward's L2 reduce traffic; ~1% extra relative dQ error under the FP8 backward's own ~7%. Numerics change.
 _CS68 = {**_CS66, "env": {**_CS66["env"], "FA4_DQ_BF16": "1"}}
+# cs68 with every 4th exp2 pair of the FA4 backward's P recompute on the FMA pipe (degree-3 polynomial, as FA4's
+# forward does; FA4 build fp8bwd_v9, FA4_BWD_EX2_EMU=4). Probe 45382: ~1.5% less backward time, same dQ/dK/dV error.
+_CS69 = {**_CS68, "env": {**_CS68["env"], "FA4_BWD_EX2_EMU": "4"}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -310,6 +313,7 @@ PRESETS = {
     "cs66_cs65_cs62_cs63_cs64": _CS66,
     "cs67_cs65_cs62_cs63": _CS67,
     "cs68_cs66_dq_bf16": _CS68,
+    "cs69_cs68_bwd_ex2_emu4": _CS69,
 }
 
 
