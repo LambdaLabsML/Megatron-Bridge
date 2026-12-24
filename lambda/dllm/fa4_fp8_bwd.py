@@ -47,6 +47,9 @@ def _note(msg):
 
 DQ_ACCUM = os.environ.get("LLADA_DQ_ACCUM_ROPE", "0") == "1"  # cs52: hand dQ to the RoPE backward as fp32 accumulator
 FUSED_SCALES = os.environ.get("LLADA_FA4_FUSED_SCALES", "0") == "1"  # cs52: one kernel for the scale vector
+# cs72 (o_fp8.py): O saved as E4M3 (cuDNN wrote it with linear_proj's delayed input scale); the patched preprocess
+# (FA4 fp8bwd_v12) reads it as 8-bit and o_descale is folded into fp8_scales[5], the dPsum multiplier.
+O_FP8 = os.environ.get("LLADA_O_FP8", "0") == "1"
 _perm_cache = {}
 
 
@@ -148,8 +151,11 @@ def _why_not(a):
 
     if isinstance(a.grad_output, Float8TensorStorage) or a.grad_output.dtype != torch.bfloat16:
         return f"dO type {type(a.grad_output).__name__} {getattr(a.grad_output, 'dtype', None)}"
-    if a.out is None or a.out.dtype != torch.bfloat16 or a.softmax_stats is None:
-        return "no bf16 O / stats"
+    o_ok = a.out is not None and a.out.dtype == torch.bfloat16
+    if not o_ok and O_FP8:
+        o_ok = a.out_fp8 is not None and _e4m3_data(a.out_fp8) is not None
+    if not o_ok or a.softmax_stats is None:
+        return "no bf16 / E4M3 O, or no stats"
     if a.attn_mask_type == "padding" and (
             a.cu_seqlens_q is None or a.cu_seqlens_kv is None
             or a.cu_seqlens_q_padded not in (None, a.cu_seqlens_q)  # TE passes the unpadded tensor itself (sbhd)
@@ -176,7 +182,12 @@ def _impl(args):
     layout = args.qkv_layout
     (q8, qd), (k8, kd), (v8, vd) = [_e4m3_data(t) for t in (args.q_fp8, args.k_fp8, args.v_fp8)]
     shape4 = q8.shape  # [s, b, h, d] or [b, s, h, d]
-    out = args.out.reshape(shape4)
+    od = None
+    if args.out is not None and args.out.dtype == torch.bfloat16:
+        out = args.out.reshape(shape4)
+    else:  # E4M3 O (cs72)
+        o8, od = _e4m3_data(args.out_fp8)
+        out = o8.reshape(shape4)
     dout = args.grad_output.reshape(shape4)
     if not dout.is_contiguous():
         dout = dout.contiguous()
@@ -208,6 +219,8 @@ def _impl(args):
         scales = torch.cat([qd * kd, c * vd * dod / p, sm * qd / c, dod / p, torch.zeros_like(c), c / p, kd / c,
                             torch.zeros_like(c)])
 
+    if od is not None:
+        scales[5:6].mul_(od)  # dPsum = o_descale * sum(O8 * dO)
     lse = args.softmax_stats
     lse = lse.reshape(lse.shape[0], lse.shape[1], lse.shape[2])  # [b, h, s, 1] -> [b, h, s]
     if not lse.is_contiguous():

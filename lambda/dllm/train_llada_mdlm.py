@@ -254,6 +254,9 @@ _CS68 = {**_CS66, "env": {**_CS66["env"], "FA4_DQ_BF16": "1"}}
 _CS69 = {**_CS68, "env": {**_CS68["env"], "FA4_BWD_EX2_EMU": "4"}}
 # cs71: cs69 + attention Q/K/V FP8 cast on delayed scaling (cs53 kernel: one RoPE pass, no amax pre-pass)
 _CS71 = {**_CS69, "env": {**_CS69["env"], "LLADA_QKV_DELAYED": "1"}}
+# cs72: cs71 + attention output O written as FP8 by cuDNN with linear_proj's delayed input scale (o_fp8.py): no O-proj
+# input cast, FA4 backward reads the E4M3 O. Needs EXTRA_PYTHONPATH=ref/fa4_probe/fp8bwd_v12.
+_CS72 = {**_CS71, "o_fp8": True, "env": {**_CS71["env"], "LLADA_O_FP8": "1"}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -317,6 +320,7 @@ PRESETS = {
     "cs68_cs66_dq_bf16": _CS68,
     "cs69_cs68_bwd_ex2_emu4": _CS69,
     "cs71_cs69_qkv_delayed": _CS71,
+    "cs72_cs71_o_fp8": _CS72,
 }
 
 
@@ -490,6 +494,10 @@ def main() -> None:
             import resid_grad_fold  # lambda/dllm/resid_grad_fold.py; hooks residual_fwd_add's fused GEMM + add
 
             resid_grad_fold.install()
+    if preset.get("o_fp8"):
+        import o_fp8  # lambda/dllm/o_fp8.py; after residual_fwd_add (reads its linear_proj op sequence)
+
+        o_fp8.install()
     if preset.get("rmsnorm_fwd_fp8"):
         import rmsnorm_fwd_fp8  # lambda/dllm/rmsnorm_fwd_fp8.py
 

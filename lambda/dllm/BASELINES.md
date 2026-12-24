@@ -1034,6 +1034,39 @@ repeats at iterations 81-100 is +0.68% to +1.79% (table above):
 | 81-100 | +0.95% | 0.972 |
 | loss at iteration 100 | 8.6381 (cs69: 8.5562) | |
 
+## cs72 (2026-12-24, same branch) - attention output O written as FP8 by cuDNN
+
+`o_fp8.py` (`LLADA_O_FP8=1`, FA4 build fp8bwd_v12 = `fa4_fp8_bwd.patch` now): for every layer except the last
+(masked-row attention), TE's `fused_attn_fwd` gets linear_proj's delayed-scaling input quantizer as `o_quantizer`, so
+cuDNN writes O as E4M3 with the projection's scale and records amax(O) in its slot; DPA runs with `fp8_output=True`
+and `NVTE_DPA_FP8CS_O_in_F16` off for that call, so TE returns and saves the FP8 O. The O-projection (residual_fwd_add's
+fused GEMM + add) consumes it without its input cast, and FA4's backward preprocess reads O as 8-bit (64-bit loads,
+same thread layout as dO) with o_descale folded into the dPsum multiplier. About 500 MB less traffic per layer per
+micro-batch (bf16 O write, cast read + write, bf16 O read in the preprocess).
+
+`test_o_fp8.py` (job 45704): dV bit-identical; dK / dQ move from the bf16-O run exactly as much as when the backward
+is fed bf16(dequant(O8)) (dK 5.77e-3 both), i.e. the only change is O's FP8 rounding in dPsum.
+
+4x B200, GBS 516, 10 iterations, alternating, both arms on FA4 fp8bwd_v12:
+
+| run | jobs | step s | data tok/s/GPU | full-model TF/GPU | MFU (FP8 4.5 PF) | performed TF/GPU |
+|---|---|---|---|---|---|---|
+| cs71 | 45706, 45708, 45710 | 29.31 / 29.38 / 29.29 | 36,060 / 35,966 / 36,084 | 2086.7 / 2081.3 / 2088.1 | 46.3-46.4% | 1999.6-2006.2 |
+| **cs72** | 45707, 45709, 45711 | **29.23 / 29.19 / 29.21** | **36,152 / 36,208 / 36,182** | **2092.1 / 2095.3 / 2093.8** | **46.5-46.6%** | 2009.9-2013.0 |
+
+Mean +0.40% tokens/s (36,181 vs 36,037); every cs72 run beats every cs71 run.
+
+Loss (job 45745, train_iters=200, cancelled at 100):
+
+| iterations | gap vs cs69 45457 | grad norm ratio | gap vs cs71 45691 |
+|---|---|---|---|
+| 1-20 | -0.00% | 1.004 | +0.00% |
+| 21-40 | -0.00% | 1.004 | -0.00% |
+| 41-60 | -0.02% | 0.963 | -0.03% |
+| 61-80 | -0.03% | 0.990 | -0.40% |
+| 81-100 | +0.01% | 1.005 | -0.93% |
+| loss at iteration 100 | 8.5480 (cs69: 8.5562, cs71: 8.6381) | | |
+
 Inside the cs54-vs-cs54 spread through 200 iterations: loss not compromised. cs69 is the new best.
 
 ## Training speed in tokens/s across the study (2026-12-16)
@@ -1080,7 +1113,8 @@ precision the GEMMs run in. Both counts are matmul FLOPs only (norms, softmax, c
 | cs66 = cs60 + FP8 CE gradient, sync-free masked-row selection, fast scan, masked-token load balance | 45151 | 516 | 29.97 | 35,257 | 2.46x | 2040.3 | 45.3% | 1959.8 (performed FLOPs) |
 | cs68 = cs66 + FA4 FP8 backward dQ partial sums reduce-added in bf16 | 45230 | 516 | 29.63 | 35,666 | 2.48x | 2063.9 | 45.9% | 1982.7 (performed FLOPs) |
 | cs69 = cs68 + every 4th exp2 pair of the FA4 backward on the FMA pipe | 45392 | 516 | 29.43 | 35,905 | 2.50x | 2077.8 | 46.2% | 1996.2 (performed FLOPs) |
-| **cs71 = cs69 + attention Q/K/V FP8 cast on delayed scaling (no RoPE amax pre-pass)** | 45668 | 516 | 29.31 | **36,050** | **2.51x** | **2086.2** | **46.4%** | 2004.2 (performed FLOPs) |
+| cs71 = cs69 + attention Q/K/V FP8 cast on delayed scaling (no RoPE amax pre-pass) | 45668 | 516 | 29.31 | 36,050 | 2.51x | 2086.2 | 46.4% | 2004.2 (performed FLOPs) |
+| **cs72 = cs71 + attention output O written as FP8 by cuDNN (no O-proj input cast)** | 45709 | 516 | 29.19 | **36,208** | **2.52x** | **2095.3** | **46.6%** | 2013.0 (performed FLOPs) |
 
 cs66 was measured on a day the node ran ~0.7% slower (cs60 35,081 in the same batch); scaled to cs60's 44507 run it would be ~35,395 tok/s/GPU, 2048 full-model TF/GPU.
 
