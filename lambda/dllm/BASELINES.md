@@ -999,6 +999,41 @@ Loss (job 45457, train_iters=200; ran to 200), mean gap vs cs54 job 44458:
 | 151-200 | +1.37% | - | - | -0.51% |
 | loss at iteration 100 / 200 (cs54: 8.5430 / -) | 8.7071 / 4.8629 | 8.7663 / - | 8.7105 / - | 8.5562 / 4.7931 |
 
+## llada-v1-qkv-delayed-v2 (2026-12-24) - attention Q/K/V FP8 cast on delayed scaling, on cs69 (cs71)
+
+From a profile of cs69 (job 45654, GBS 48, step 3): GEMM 53.2%, attention 36.0% (FA4 backward 25.4%, cuDNN forward
+10.3%), FP8 casts / amax 5.2%, RMSNorm 1.4%, elementwise + copies 1.5%. The largest remaining non-GEMM item is the
+RoPE forward: an amax pass over mixed QKV (0.6%) then the RoPE + cast pass (0.8%). cs71 turns on the cs53 kernel
+(`LLADA_QKV_DELAYED=1`, `rope_fp8._rope_cast_delayed_kernel`): the cast takes its scale from the layer's amax history
+and records this call's amax in the same pass, so the amax pre-pass and one read of mixed QKV go away. Numerics
+change (scale from history instead of the current tensor); cs55 had shown loss inside the noise band over 200
+iterations but was left undecided.
+
+Not adopted, same day: cs70 (local branch llada-v1-dv-fp8, FA4 build fp8bwd_v11) writes dV as FP8 straight from the
+FA4 backward epilogue (smem + TMA, fused amax) so the RoPE backward skips V. Bit-exact vs bf16-then-cast, but the
+attention backward costs +1.3% J/call and +5.5% time; A/B 45469-45474: 35,260 vs cs69 35,871 tok/s/GPU (-1.7%).
+
+4x B200, GBS 516, 10 iterations, alternating, FA4 build fp8bwd_v9:
+
+| run | jobs | step s | data tok/s/GPU | full-model TF/GPU | MFU (FP8 4.5 PF) | performed TF/GPU |
+|---|---|---|---|---|---|---|
+| cs69 | 45663, 45665, 45667 | 29.39 / 29.42 / 29.41 | 35,962 / 35,918 / 35,932 | 2081.1 / 2078.5 / 2079.4 | 46.2% | 1996.9-1999.4 |
+| **cs71** | 45664, 45666, 45668 | **29.32 / 29.32 / 29.31** | **36,046 / 36,037 / 36,050** | **2086.0 / 2085.4 / 2086.2** | **46.4%** | 2003.5-2004.2 |
+
+Mean +0.30% tokens/s (36,044 vs 35,937); every cs71 run beats every cs69 run.
+
+Loss (job 45691, train_iters=200, cancelled at 100), mean gap vs cs69 job 45457; noise floor from identical-config
+repeats at iterations 81-100 is +0.68% to +1.79% (table above):
+
+| iterations | loss gap | grad norm ratio |
+|---|---|---|
+| 1-20 | -0.00% | 1.004 |
+| 21-40 | -0.00% | 1.004 |
+| 41-60 | +0.01% | 0.981 |
+| 61-80 | +0.38% | 1.148 |
+| 81-100 | +0.95% | 0.972 |
+| loss at iteration 100 | 8.6381 (cs69: 8.5562) | |
+
 Inside the cs54-vs-cs54 spread through 200 iterations: loss not compromised. cs69 is the new best.
 
 ## Training speed in tokens/s across the study (2026-12-16)
@@ -1044,7 +1079,8 @@ precision the GEMMs run in. Both counts are matmul FLOPs only (norms, softmax, c
 | cs60 = cs54 + residual-gradient add in the RMSNorm backward, Triton RMSNorm forward -> FP8 | 44507 | 516 | 30.00 | 35,224 | 2.45x | 2038.4 | 45.3% | 1959.5 (performed FLOPs) |
 | cs66 = cs60 + FP8 CE gradient, sync-free masked-row selection, fast scan, masked-token load balance | 45151 | 516 | 29.97 | 35,257 | 2.46x | 2040.3 | 45.3% | 1959.8 (performed FLOPs) |
 | cs68 = cs66 + FA4 FP8 backward dQ partial sums reduce-added in bf16 | 45230 | 516 | 29.63 | 35,666 | 2.48x | 2063.9 | 45.9% | 1982.7 (performed FLOPs) |
-| **cs69 = cs68 + every 4th exp2 pair of the FA4 backward on the FMA pipe** | 45392 | 516 | 29.43 | **35,905** | **2.50x** | **2077.8** | **46.2%** | 1996.2 (performed FLOPs) |
+| cs69 = cs68 + every 4th exp2 pair of the FA4 backward on the FMA pipe | 45392 | 516 | 29.43 | 35,905 | 2.50x | 2077.8 | 46.2% | 1996.2 (performed FLOPs) |
+| **cs71 = cs69 + attention Q/K/V FP8 cast on delayed scaling (no RoPE amax pre-pass)** | 45668 | 516 | 29.31 | **36,050** | **2.51x** | **2086.2** | **46.4%** | 2004.2 (performed FLOPs) |
 
 cs66 was measured on a day the node ran ~0.7% slower (cs60 35,081 in the same batch); scaled to cs60's 44507 run it would be ~35,395 tok/s/GPU, 2048 full-model TF/GPU.
 

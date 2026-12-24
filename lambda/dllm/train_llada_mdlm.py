@@ -252,6 +252,8 @@ _CS68 = {**_CS66, "env": {**_CS66["env"], "FA4_DQ_BF16": "1"}}
 # cs68 with every 4th exp2 pair of the FA4 backward's P recompute on the FMA pipe (degree-3 polynomial, as FA4's
 # forward does; FA4 build fp8bwd_v9, FA4_BWD_EX2_EMU=4). Probe 45382: ~1.5% less backward time, same dQ/dK/dV error.
 _CS69 = {**_CS68, "env": {**_CS68["env"], "FA4_BWD_EX2_EMU": "4"}}
+# cs71: cs69 + attention Q/K/V FP8 cast on delayed scaling (cs53 kernel: one RoPE pass, no amax pre-pass)
+_CS71 = {**_CS69, "env": {**_CS69["env"], "LLADA_QKV_DELAYED": "1"}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -314,6 +316,7 @@ PRESETS = {
     "cs67_cs65_cs62_cs63": _CS67,
     "cs68_cs66_dq_bf16": _CS68,
     "cs69_cs68_bwd_ex2_emu4": _CS69,
+    "cs71_cs69_qkv_delayed": _CS71,
 }
 
 
