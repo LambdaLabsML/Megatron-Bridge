@@ -263,6 +263,10 @@ _CS73 = {**_CS72, "rank_rebalance": True}
 # cs77: cs73 + attention dO quantized without TE's amax scan (fa4_fp8_bwd.py LLADA_DO_DELAYED): one cast pass that also
 # collects amax; the scale is predicted from the layer above (see fa4_fp8_bwd.py). Changes dO rounding.
 _CS77 = {**_CS73, "env": {**_CS73["env"], "LLADA_DO_DELAYED": "1"}}
+# cs78: cs77 with x16 headroom on the predicted dO scale (target 28 of 448). At x2 (cs77) the loss drifts up from
+# iteration 60 (+1.7% at 81-100, jobs 46122/46128: the prediction error grows as training moves on and dO saturates);
+# at x16 it is back on cs73's curve (job 46130). E4M3 is floating point, so the headroom costs range, not precision.
+_CS78 = {**_CS77, "env": {**_CS77["env"], "LLADA_DO_TARGET": "28"}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -329,6 +333,7 @@ PRESETS = {
     "cs72_cs71_o_fp8": _CS72,
     "cs73_cs72_rank_rebalance": _CS73,
     "cs77_cs73_do_delayed": _CS77,
+    "cs78_cs77_do_headroom16": _CS78,
 }
 
 
