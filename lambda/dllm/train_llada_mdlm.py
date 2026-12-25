@@ -260,6 +260,9 @@ _CS72 = {**_CS71, "o_fp8": True, "env": {**_CS71["env"], "LLADA_O_FP8": "1"}}
 # cs73: cs72 + rank load rebalance (rank_rebalance.py): the per-step noise levels are dealt unevenly across DP ranks,
 # steered by each rank's measured finish time, so the slowest GPU gets fewer masked rows and the others wait less.
 _CS73 = {**_CS72, "rank_rebalance": True}
+# cs77: cs73 + attention dO quantized without TE's amax scan (fa4_fp8_bwd.py LLADA_DO_DELAYED): one cast pass that also
+# collects amax; the scale is predicted from the layer above (see fa4_fp8_bwd.py). Changes dO rounding.
+_CS77 = {**_CS73, "env": {**_CS73["env"], "LLADA_DO_DELAYED": "1"}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -325,6 +328,7 @@ PRESETS = {
     "cs71_cs69_qkv_delayed": _CS71,
     "cs72_cs71_o_fp8": _CS72,
     "cs73_cs72_rank_rebalance": _CS73,
+    "cs77_cs73_do_delayed": _CS77,
 }
 
 

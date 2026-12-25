@@ -24,6 +24,7 @@ The patched flash_attn must be first on PYTHONPATH (baseline_llada.sbatch: EXTRA
 patched flash_attn>) since the package imports itself by absolute name.
 """
 
+import atexit
 import os
 
 import torch
@@ -50,7 +51,80 @@ FUSED_SCALES = os.environ.get("LLADA_FA4_FUSED_SCALES", "0") == "1"  # cs52: one
 # cs72 (o_fp8.py): O saved as E4M3 (cuDNN wrote it with linear_proj's delayed input scale); the patched preprocess
 # (FA4 fp8bwd_v12) reads it as 8-bit and o_descale is folded into fp8_scales[5], the dPsum multiplier.
 O_FP8 = os.environ.get("LLADA_O_FP8", "0") == "1"
+# cs77: dO quantized without TE's amax scan: one cast pass that also collects amax. dO's amax swings by 10-100x from
+# one micro-batch to the next (it follows the batch's noise levels through the 1/t loss weights), so the previous
+# call's amax is useless as a scale (job 46096: up to 4% of dO saturated). What is stable is a layer's amax relative
+# to the layer above it, so the scale is predicted as
+#   amax_pred[L] = amax_prev[L] / amax_prev[L+1] * amax_now[L+1]        (L+1 ran just before L in this backward)
+# with x2 headroom (target 224 of 448). The top layer, layer 1 and each layer's first call keep current scaling.
+DO_DELAYED = os.environ.get("LLADA_DO_DELAYED", "0") == "1"
+DO_TARGET = float(os.environ.get("LLADA_DO_TARGET", "224"))  # |dO8| at the predicted amax (E4M3 max 448)
+DO_CHECK = int(os.environ.get("LLADA_DO_CHECK", "0"))  # print amax / predicted and saturation for the first N calls
+# layers kept on current scaling besides the top one: layer 1's amax does not follow the layer above (job 46098: off by
+# up to 11x, 1.2% of dO saturated)
+DO_CS_LAYERS = {int(x) for x in os.environ.get("LLADA_DO_CS_LAYERS", "1").split(",") if x}
+_do_state = {}  # layer key -> float32[3] ring: call n reads slot n % 3, collects amax in (n + 1) % 3, clears (n + 2) % 3
+_do_last = {}  # layer key -> call index of the layer's latest ring update
+_DOK = []
 _perm_cache = {}
+
+
+def _do_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def k(x_ptr, out_ptr, st_ptr, up_ptr, sinv_ptr, n, rd, wr, zr, target, BLOCK: tl.constexpr, STAGES: tl.constexpr):
+        pid = tl.program_id(0)
+        nprog = tl.num_programs(0)
+        rel = tl.math.div_rn(tl.load(st_ptr + rd), tl.maximum(tl.load(up_ptr + rd), 1e-30))
+        amax = tl.maximum(rel * tl.load(up_ptr + wr), 1e-30)
+        scale = tl.math.div_rn(target, amax)
+        if pid == 0:
+            tl.store(sinv_ptr, tl.math.div_rn(amax, target))
+            tl.store(st_ptr + zr, 0.0)  # the next call's amax slot (nothing reads or writes it in this call)
+        a = tl.zeros([], tl.float32)
+        off0 = tl.arange(0, BLOCK)
+        for t in tl.range(pid, tl.cdiv(n, BLOCK), nprog, num_stages=STAGES):
+            off = t * BLOCK + off0
+            m = off < n
+            x = tl.load(x_ptr + off, mask=m, other=0.0).to(tl.float32)
+            a = tl.maximum(a, tl.max(tl.abs(x)))
+            q = tl.clamp(x * scale, -448.0, 448.0)
+            tl.store(out_ptr + off, q.to(tl.float8e4nv), mask=m)
+        tl.atomic_max(st_ptr + wr, a)
+
+    return k
+
+
+def _do_delayed(dout, key, n_call):
+    """bf16 dO -> (E4M3 bytes, scale_inv [1]) on the predicted scale, or None (no previous call on this layer, or the
+    layer above has not run in this backward)."""
+    st, up = _do_state.get(key), _do_state.get(key + 1)
+    if (key in DO_CS_LAYERS or st is None or up is None or _do_last.get(key) != n_call - 1 or _do_last.get(key + 1) != n_call
+            or dout.numel() >= 2**31):
+        return None
+    import triton
+
+    if not _DOK:
+        _DOK.append(_do_kernel())
+    out = torch.empty(dout.shape, device=dout.device, dtype=torch.float8_e4m3fn)
+    sinv = torch.empty(1, device=dout.device, dtype=torch.float32)
+    n = dout.numel()
+    block = 4096
+    n_sm = torch.cuda.get_device_properties(dout.device).multi_processor_count
+    progs = min(n_sm * 2, triton.cdiv(n, block))
+    _DOK[0][(progs,)](dout, out, st, up, sinv, n, n_call % 3, (n_call + 1) % 3, (n_call + 2) % 3, DO_TARGET,
+                      BLOCK=block, STAGES=3, num_warps=4)
+    _do_last[key] = n_call
+    stats["do_delayed"] = stats.get("do_delayed", 0) + 1
+    if DO_CHECK and stats["do_delayed"] <= DO_CHECK:  # smoke only: host syncs
+        pred, cur = float(sinv) * DO_TARGET, float(st[(n_call + 1) % 3])
+        sat = float((out.view(torch.uint8) & 0x7F).eq(0x7E).float().mean())
+        print(f"[fa4_fp8_bwd] dO check rank {torch.distributed.get_rank() if torch.distributed.is_initialized() else 0}"
+              f" layer {key} call {n_call}: amax {cur:.4e} / predicted {pred:.4e} = {cur / max(pred, 1e-30):.3f}, "
+              f"saturated {sat:.2e}", flush=True)
+    return out, sinv
 
 
 def _dq_perm(fai, device):
@@ -196,11 +270,24 @@ def _impl(args):
     from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer
     import transformer_engine_torch as tex
 
-    dq_ = Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, dout.device, columnwise=False)
-    do_fp8 = dq_(dout)
-    do8, dod = do_fp8._data.view(torch.float8_e4m3fn), do_fp8._scale_inv.reshape(1).float()
-
     key = args.layer_number  # TE builds new quantizer objects per call; the layer number is stable
+    n_call = _calls.get(key, 0)
+    dd = _do_delayed(dout, key, n_call) if DO_DELAYED else None
+    if dd is not None:
+        do8, dod = dd
+    else:
+        dq_ = Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, dout.device, columnwise=False)
+        do_fp8 = dq_(dout)
+        do8, dod = do_fp8._data.view(torch.float8_e4m3fn), do_fp8._scale_inv.reshape(1).float()
+        if DO_DELAYED:  # current scaling (top layer, first call): record this call's amax = scale_inv * 448
+            st = _do_state.get(key)
+            if st is None:
+                st = _do_state[key] = torch.zeros(3, device=dout.device, dtype=torch.float32)
+            torch.mul(dod, 448.0, out=st[(n_call + 1) % 3:(n_call + 1) % 3 + 1])
+            st[(n_call + 2) % 3:(n_call + 2) % 3 + 1].zero_()
+            _do_last[key] = n_call
+            _note("dO on predicted scaling (layer amax relative to the layer above, target "
+                  f"{DO_TARGET:g} of 448; top layer and first calls on current scaling)")
     p = 2.0**P_SHIFT
     sm = float(args.attn_scale)
     if FUSED_SCALES:
@@ -269,6 +356,11 @@ def _impl(args):
     return dq, dk, dv, None, None
 
 
+def _report():
+    if stats["fa4"] and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
+        print(f"[fa4_fp8_bwd] stats {stats}", flush=True)
+
+
 def install():
     """Route TE's FP8 fused-attention backward through the FA4 FP8 single-pass kernel (our case only)."""
     global _orig_impl
@@ -278,5 +370,6 @@ def install():
         return
     _orig_impl = be._fused_attn_backward_impl
     be._fused_attn_backward_impl = _impl
+    atexit.register(_report)
     fai = _fai()
     _note(f"installed; flash_attn.cute from {os.path.dirname(fai.__file__)}")
