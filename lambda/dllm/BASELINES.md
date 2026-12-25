@@ -1069,6 +1069,41 @@ Loss (job 45745, train_iters=200, cancelled at 100):
 
 Inside the cs54-vs-cs54 spread through 200 iterations: loss not compromised. cs69 is the new best.
 
+## llada-v1-rank-rebalance (2026-12-25) - masked-token load steered away from the slowest GPU, on cs72 (cs73)
+
+Gradients are reduced once per step, so the step ends when the slowest DP rank finishes; the others idle. A cs72 run
+with `LLADA_STEP_PROBE=1` and a 200 ms power sampler (job 45877) shows one GPU finishing ~250 ms after the other three
+every step (compute 29.10 s vs 28.85-28.88 s; same ~975 W average, lowest SM clock): slower silicon, not load.
+cs64's mask balance gives every rank the same masked-token load, which is only right for equally fast GPUs.
+
+`rank_rebalance.py` (preset flag `rank_rebalance`, needs `mask_balance`): each rank records the wall-clock time its
+compute stream finishes the step (one compute-stream sync), the ranks exchange the times (one 4-element all_reduce),
+and an integral controller (gain 0.6, 11.5 ms per unit of sum(t)) offsets each rank's target sum of noise levels;
+the step's globally drawn, sorted t values are dealt greedily to the rank furthest below its target (equal counts).
+Every t is still an i.i.d. U(0, 1) draw paired with a sequence independently of the data, so the global batch's
+(sequence, t) pairs are unchanged; only which rank processes which pair changes. The finish-time spread falls from
+~370 ms to 5-40 ms within 6 steps (job 45878); the slowest GPU settles at about half the masked rows of the fastest.
+
+4x B200, GBS 516, 11 iterations (first 6 excluded so the controller has settled), alternating:
+
+| run | jobs | step s | data tok/s/GPU | full-model TF/GPU | MFU (FP8 4.5 PF) | performed TF/GPU |
+|---|---|---|---|---|---|---|
+| cs72 | 45908, 45910, 45912 | 29.19 / 29.27 / 29.29 | 36,203 / 36,104 / 36,073 | 2095.0 / 2089.3 / 2087.5 | 46.4-46.6% | 2005.3-2012.6 |
+| **cs73** | 45909, 45911, 45913 | **28.98 / 29.07 / 29.04** | **36,464 / 36,356 / 36,385** | **2110.1 / 2103.9 / 2105.6** | **46.8-46.9%** | 2021.0-2027.1 |
+
+Mean +0.76% tokens/s (36,402 vs 36,127); every cs73 run beats every cs72 run. The gain depends on how unequal the
+node's GPUs are; with equal GPUs it reduces to cs64.
+
+Loss (job 45923, train_iters=200, cancelled at 100) vs cs72 45745, 20-iteration mean lm loss:
+
+| iterations | cs72 | cs73 | gap |
+|---|---|---|---|
+| 1-20 | 11.4801 | 11.4806 | +0.00% |
+| 21-40 | 10.9506 | 10.9465 | -0.04% |
+| 41-60 | 10.5285 | 10.5375 | +0.09% |
+| 61-80 | 9.7726 | 9.7802 | +0.08% |
+| 81-100 | 8.9859 | 8.9736 | -0.14% |
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -1114,7 +1149,8 @@ precision the GEMMs run in. Both counts are matmul FLOPs only (norms, softmax, c
 | cs68 = cs66 + FA4 FP8 backward dQ partial sums reduce-added in bf16 | 45230 | 516 | 29.63 | 35,666 | 2.48x | 2063.9 | 45.9% | 1982.7 (performed FLOPs) |
 | cs69 = cs68 + every 4th exp2 pair of the FA4 backward on the FMA pipe | 45392 | 516 | 29.43 | 35,905 | 2.50x | 2077.8 | 46.2% | 1996.2 (performed FLOPs) |
 | cs71 = cs69 + attention Q/K/V FP8 cast on delayed scaling (no RoPE amax pre-pass) | 45668 | 516 | 29.31 | 36,050 | 2.51x | 2086.2 | 46.4% | 2004.2 (performed FLOPs) |
-| **cs72 = cs71 + attention output O written as FP8 by cuDNN (no O-proj input cast)** | 45709 | 516 | 29.19 | **36,208** | **2.52x** | **2095.3** | **46.6%** | 2013.0 (performed FLOPs) |
+| cs72 = cs71 + attention output O written as FP8 by cuDNN (no O-proj input cast) | 45709 | 516 | 29.19 | 36,208 | 2.52x | 2095.3 | 46.6% | 2013.0 (performed FLOPs) |
+| **cs73 = cs72 + rank load rebalance (noise levels dealt by measured finish time)** | 45909 | 516 | 28.98 | **36,464** | **2.54x** | **2110.1** | **46.9%** | 2027.1 (performed FLOPs) |
 
 cs66 was measured on a day the node ran ~0.7% slower (cs60 35,081 in the same batch); scaled to cs60's 44507 run it would be ~35,395 tok/s/GPU, 2048 full-model TF/GPU.
 
