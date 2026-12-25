@@ -257,6 +257,10 @@ _CS71 = {**_CS69, "env": {**_CS69["env"], "LLADA_QKV_DELAYED": "1"}}
 # cs72: cs71 + attention output O written as FP8 by cuDNN with linear_proj's delayed input scale (o_fp8.py): no O-proj
 # input cast, FA4 backward reads the E4M3 O. Needs EXTRA_PYTHONPATH=ref/fa4_probe/fp8bwd_v12.
 _CS72 = {**_CS71, "o_fp8": True, "env": {**_CS71["env"], "LLADA_O_FP8": "1"}}
+# cs76: cs72 + RoPE and the delayed FP8 cast of Q / K / V in the QKV GEMM's epilogue (qkv_rope_epi.py; quack exact
+# cos / sin table epilogue, bit-identical FP8 Q / K / V). The bf16 mixed QKV is no longer written and re-read; Q / K
+# reach the attention with their head dim in RoPE-pair order and rope_bwd_fp8's pair-order kernel maps dQ / dK back.
+_CS76 = {**_CS72, "qkv_rope_epi": True}
 # cs73: cs72 + rank load rebalance (rank_rebalance.py): the per-step noise levels are dealt unevenly across DP ranks,
 # steered by each rank's measured finish time, so the slowest GPU gets fewer masked rows and the others wait less.
 _CS73 = {**_CS72, "rank_rebalance": True}
@@ -267,6 +271,14 @@ _CS77 = {**_CS73, "env": {**_CS73["env"], "LLADA_DO_DELAYED": "1"}}
 # iteration 60 (+1.7% at 81-100, jobs 46122/46128: the prediction error grows as training moves on and dO saturates);
 # at x16 it is back on cs73's curve (job 46130). E4M3 is floating point, so the headroom costs range, not precision.
 _CS78 = {**_CS77, "env": {**_CS77["env"], "LLADA_DO_TARGET": "28"}}
+# cs79: cs78 + cs76's QKV epilogue (exact table variant), restacked.
+_CS79 = {**_CS78, "qkv_rope_epi": True}
+# cs80: cs79 with cos / sin computed in the epilogue (quack MUFU sincos, 256x256 tiles) instead of loaded from a table,
+# and without the bf16 rounding steps: -17% J per call vs GEMM + pass in probe 46016, but ~2.9% of Q / K FP8 codes
+# differ by one from cs72's.
+_CS80 = {**_CS79, "env": {**_CS79["env"], "LLADA_QKV_ROPE_EPI_MUFU": "1"}}
+# cs81: cs78 with layer 1's dO also on the predicted scale (only the top layer stays on current scaling).
+_CS81 = {**_CS78, "env": {**_CS78["env"], "LLADA_DO_CS_LAYERS": ""}}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -331,9 +343,13 @@ PRESETS = {
     "cs69_cs68_bwd_ex2_emu4": _CS69,
     "cs71_cs69_qkv_delayed": _CS71,
     "cs72_cs71_o_fp8": _CS72,
+    "cs76_cs72_qkv_rope_epi": _CS76,
     "cs73_cs72_rank_rebalance": _CS73,
     "cs77_cs73_do_delayed": _CS77,
     "cs78_cs77_do_headroom16": _CS78,
+    "cs79_cs78_qkv_rope_epi": _CS79,
+    "cs80_cs79_qkv_rope_epi_mufu": _CS80,
+    "cs81_cs78_do_layer1": _CS81,
 }
 
 
@@ -562,6 +578,10 @@ def main() -> None:
         import rope_bwd_fp8  # lambda/dllm/rope_bwd_fp8.py; hooks rope_fp8's backward (after rope_fp8.install)
 
         rope_bwd_fp8.install()
+    if preset.get("qkv_rope_epi"):
+        import qkv_rope_epi  # lambda/dllm/qkv_rope_epi.py; after rope_fp8.install() and rope_bwd_fp8.install()
+
+        qkv_rope_epi.install()
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     # LLaDA is bidirectional: never build/ship the dataset's causal mask (MDLMStep passes attention_mask=None).
     cfg.dataset.skip_getting_attention_mask_from_dataset = True

@@ -213,7 +213,7 @@ def _e4m3_data(t):
 def _why_not(a):
     if not a.fp8 or a.qkv_type != "current":
         return f"fp8={a.fp8} qkv_type={a.qkv_type}"
-    if a.qkv_layout not in ("sbhd_sbhd_sbhd", "bshd_bshd_bshd"):
+    if a.qkv_layout not in ("sbhd_sbhd_sbhd", "bshd_bshd_bshd", "sbh3d"):  # sbh3d: qkv_rope_epi (cs76)
         return f"qkv_layout {a.qkv_layout}"
     if a.attn_mask_type not in ("no_mask", "padding") or a.attn_bias_type != "no_bias" or (a.dropout_p or 0.0) != 0.0:
         return f"mask {a.attn_mask_type} bias {a.attn_bias_type} dropout {a.dropout_p}"
@@ -242,7 +242,7 @@ def _why_not(a):
 
 
 def _bshd(t, layout):
-    return t.transpose(0, 1) if layout.startswith("sbhd") else t
+    return t.transpose(0, 1) if layout[0] == "s" else t
 
 
 def _impl(args):
@@ -322,7 +322,7 @@ def _impl(args):
         seqused_q = args.cu_seqlens_q.diff().to(torch.int32)
         extra["seqused_q"] = seqused_q
         extra["seqused_k"] = args.cu_seqlens_kv.diff().to(torch.int32)
-    use_acc = DQ_ACCUM and seqused_q is None and layout.startswith("sbhd")
+    use_acc = DQ_ACCUM and seqused_q is None and layout[0] == "s"
     if use_acc:
         extra["return_dq_accum"] = True
     dq, dk, dv = fai._flash_attn_bwd(
