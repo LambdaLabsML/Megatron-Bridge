@@ -257,6 +257,9 @@ _CS71 = {**_CS69, "env": {**_CS69["env"], "LLADA_QKV_DELAYED": "1"}}
 # cs72: cs71 + attention output O written as FP8 by cuDNN with linear_proj's delayed input scale (o_fp8.py): no O-proj
 # input cast, FA4 backward reads the E4M3 O. Needs EXTRA_PYTHONPATH=ref/fa4_probe/fp8bwd_v12.
 _CS72 = {**_CS71, "o_fp8": True, "env": {**_CS71["env"], "LLADA_O_FP8": "1"}}
+# cs73: cs72 + rank load rebalance (rank_rebalance.py): the per-step noise levels are dealt unevenly across DP ranks,
+# steered by each rank's measured finish time, so the slowest GPU gets fewer masked rows and the others wait less.
+_CS73 = {**_CS72, "rank_rebalance": True}
 
 PRESETS = {
     "p0_baseline": _P0,
@@ -321,6 +324,7 @@ PRESETS = {
     "cs69_cs68_bwd_ex2_emu4": _CS69,
     "cs71_cs69_qkv_delayed": _CS71,
     "cs72_cs71_o_fp8": _CS72,
+    "cs73_cs72_rank_rebalance": _CS73,
 }
 
 
@@ -526,7 +530,13 @@ def main() -> None:
     if preset.get("mask_balance"):
         import mask_balance  # lambda/dllm/mask_balance.py; before sync_free_select, which wraps its masking
 
-        mask_balance.install()
+        if preset.get("rank_rebalance"):
+            import rank_rebalance  # lambda/dllm/rank_rebalance.py (cs73)
+
+            rank_rebalance.install()
+            mask_balance.install(deal=rank_rebalance.deal)
+        else:
+            mask_balance.install()
     if preset.get("sync_free_select"):
         import sync_free_select  # lambda/dllm/sync_free_select.py; after grad_nan_check and last_layer_attn_masked
 

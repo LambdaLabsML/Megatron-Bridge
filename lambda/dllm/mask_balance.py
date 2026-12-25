@@ -20,7 +20,8 @@ stats = {"steps": 0}
 _s = {"gen": None, "t": None, "calls": 0}
 
 
-def install(seed=4321):
+def install(seed=4321, deal=None):
+    _s["deal"] = deal
     from megatron.bridge.diffusion.models.common import mdlm_step
     from megatron.core import parallel_state
     from megatron.core.num_microbatches_calculator import get_num_microbatches
@@ -44,6 +45,10 @@ def install(seed=4321):
             k = torch.arange(per, device=dev)
             pos = k * dp + torch.where(k % 2 == 0, r, dp - 1 - r)  # snake deal: round k gives rank r one value
             mine = srt.index_select(0, pos)
+            if _s.get("deal") is not None:  # rank_rebalance (cs73): weighted deal; None until it has timings
+                idx = _s["deal"](srt, dp, per, r)
+                if idx is not None:
+                    mine = srt.index_select(0, idx)
             _s["t"] = mine.index_select(0, torch.randperm(per, device=dev, generator=_s["gen"]))
             if stats["steps"] < 3 and r == 0:
                 sums = [srt.index_select(0, k * dp + torch.where(k % 2 == 0, q, dp - 1 - q)).sum() for q in range(dp)]
