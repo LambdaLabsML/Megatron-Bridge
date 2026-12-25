@@ -1104,6 +1104,46 @@ Loss (job 45923, train_iters=200, cancelled at 100) vs cs72 45745, 20-iteration 
 | 61-80 | 9.7726 | 9.7802 | +0.08% |
 | 81-100 | 8.9859 | 8.9736 | -0.14% |
 
+## llada-v1-do-delayed (2026-12-25) - attention dO cast without the amax scan, on cs73 (cs77, cs78)
+
+The FA4 backward takes dO as E4M3. Until cs73 it was quantized with TE's current scaling: an amax scan over the
+201 MB bf16 tensor, then the cast. `fa4_fp8_bwd.py` with `LLADA_DO_DELAYED=1` does one Triton pass that casts and
+collects amax.
+
+A plain delayed scale (the layer's previous amax) does not work: dO's amax swings 10-100x from one micro-batch to the
+next, following the batch's noise levels through the 1/t loss weights, and up to 4% of dO saturated (job 46096).
+What is stable is a layer's amax relative to the layer above it, which has just run in the same backward pass:
+
+    amax_pred[L] = amax_prev[L] / amax_prev[L+1] * amax_now[L+1]
+
+Over the first 5 iterations the actual amax is within 0.75-1.68x of the prediction on all 30 covered layers (job
+46099). The top layer (nothing above it), layer 1 (off by up to 11x, job 46098) and each layer's first call keep
+current scaling: 14,160 of 15,136 casts per rank take the new path.
+
+Headroom matters. cs77 scales the predicted amax to 224 of E4M3's 448 (x2 headroom) and its loss drifts up from
+iteration 60, reproducibly; cs78 scales it to 28 (x16) and is back on cs73's curve. E4M3 is floating point, so the
+headroom costs range, not precision. 20-iteration mean lm loss (train_iters=200, cancelled at 100) vs cs73 45923:
+
+| iterations | cs73 | cs77 (46122) | cs77 (46128) | cs78 (46130) |
+|---|---|---|---|---|
+| 1-20 | 11.4806 | +0.00% | +0.02% | +0.00% |
+| 21-40 | 10.9465 | +0.02% | +0.01% | +0.01% |
+| 41-60 | 10.5375 | +0.03% | -0.06% | -0.02% |
+| 61-80 | 9.7802 | +0.43% | +0.56% | -0.02% |
+| 81-100 | 8.9736 | +1.69% | +1.71% | +0.17% |
+
+4x B200, GBS 516, 11 iterations (first 6 excluded), alternating:
+
+| run | jobs | step s | data tok/s/GPU | full-model TF/GPU | MFU (FP8 4.5 PF) | performed TF/GPU |
+|---|---|---|---|---|---|---|
+| cs73 | 46149, 46151, 46153 | 28.89 / 28.93 / 28.94 | 36,574 / 36,529 / 36,513 | 2116.5 / 2113.9 / 2113.0 | 46.95-47.03% | 2029.9-2033.2 |
+| **cs78** | 46150, 46152, 46154 | **28.90 / 28.87 / 28.87** | **36,563 / 36,603 / 36,608** | **2115.9 / 2118.2 / 2118.5** | **47.02-47.08%** | 2032.6-2035.1 |
+
+Mean +0.14% tokens/s (36,591 vs 36,539); the first pair is level (-0.03%), the other two are +0.2%. cs77 (same kernel,
+x2 headroom; jobs 46100-46105) measured 36,585 vs 36,549 (+0.10%). The gain is at the edge of run-to-run noise;
+cs77 is not recommended because of its loss drift. (cs73 reads ~2115 TF/GPU here against ~2106 in its own section:
+the node was less shared during these runs.)
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -1151,6 +1191,7 @@ precision the GEMMs run in. Both counts are matmul FLOPs only (norms, softmax, c
 | cs71 = cs69 + attention Q/K/V FP8 cast on delayed scaling (no RoPE amax pre-pass) | 45668 | 516 | 29.31 | 36,050 | 2.51x | 2086.2 | 46.4% | 2004.2 (performed FLOPs) |
 | cs72 = cs71 + attention output O written as FP8 by cuDNN (no O-proj input cast) | 45709 | 516 | 29.19 | 36,208 | 2.52x | 2095.3 | 46.6% | 2013.0 (performed FLOPs) |
 | **cs73 = cs72 + rank load rebalance (noise levels dealt by measured finish time)** | 45909 | 516 | 28.98 | **36,464** | **2.54x** | **2110.1** | **46.9%** | 2027.1 (performed FLOPs) |
+| **cs78 = cs73 + attention dO cast without the amax scan (scale predicted from the layer above, x16 headroom)** | 46154 | 516 | 28.87 | **36,608** | **2.55x** | **2118.5** | **47.1%** | 2035.1 (performed FLOPs) |
 
 cs66 was measured on a day the node ran ~0.7% slower (cs60 35,081 in the same batch); scaled to cs60's 44507 run it would be ~35,395 tok/s/GPU, 2048 full-model TF/GPU.
 
