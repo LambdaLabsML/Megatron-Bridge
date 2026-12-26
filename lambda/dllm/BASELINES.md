@@ -1144,6 +1144,51 @@ x2 headroom; jobs 46100-46105) measured 36,585 vs 36,549 (+0.10%). The gain is a
 cs77 is not recommended because of its loss drift. (cs73 reads ~2115 TF/GPU here against ~2106 in its own section:
 the node was less shared during these runs.)
 
+## llada-v1-qkv-rope-epi-mufu (2026-12-26) - RoPE + FP8 cast in the QKV GEMM epilogue, sin/cos in the kernel, on cs78 (cs79, cs80, cs81)
+
+cs78 runs the QKV projection as a cuBLAS FP8 GEMM that writes the mixed QKV in bf16 (604 MB), then one Triton pass
+that reads it, applies RoPE and writes FP8 Q / K / V on the delayed scale. `qkv_rope_epi.py` runs the GEMM in quack
+(CuTe-DSL, SM100) and does the rotation and the FP8 store in its epilogue; the bf16 mixed QKV is never written. RoPE
+pairs columns (j, j + 64), the epilogue pairs adjacent accumulator columns, so Q and K reach the attention with their
+head dim in pair order and `rope_bwd_fp8.py`'s pair-order kernel maps dQ / dK back. The last layer and each layer's
+first call keep the unfused path (14,695 fused / 505 unfused QKV calls per rank in an 11-iteration run).
+
+Single-GPU energy per call under sustained load (job 46016; M 24576, N 12288, K 4096):
+
+| arm | ms | J | vs cuBLAS + pass |
+|---|---|---|---|
+| cuBLAS GEMM + delayed RoPE / cast pass (cs78) | 1.148 | 1.134 | ref |
+| table epilogue, exact, 256x192 tiles (cs79) | 1.026 | 1.025 | -9.6%, FP8 Q / K / V bit-identical |
+| in-kernel sincos, 256x256 tiles (cs80) | 0.956 | 0.938 | -17.3%, 2.9% of Q / K codes differ by one |
+
+cs79 reproduces the unfused arithmetic exactly (bf16 rounding of the GEMM output and of the rotated value, cos / sin
+from a table). cs80 (`LLADA_QKV_ROPE_EPI_MUFU=1`) computes cos / sin in the epilogue with quack's sincos, drops the two
+bf16 rounding steps and uses 256x256 tiles (no table to load, so the wider tile fits). cs81 is unrelated to the
+epilogue: cs78 with layer 1's dO on the predicted scale as well.
+
+4x B200, GBS 516, 11 iterations (first 6 excluded), four arms alternating over three rounds:
+
+| run | jobs | step s | data tok/s/GPU | full-model TF/GPU | MFU (FP8 4.5 PF) |
+|---|---|---|---|---|---|
+| cs78 | 46205, 46209, 46213 | 29.01 / 28.97 / 29.01 | 36,427 / 36,476 / 36,426 | 2108.0 / 2110.8 / 2108.0 | 46.84-46.91% |
+| **cs80** | 46206, 46210, 46214 | **28.86 / 28.87 / 28.88** | **36,616 / 36,605 / 36,597** | **2118.9 / 2118.3 / 2117.8** | **47.06-47.09%** |
+| cs79 | 46207, 46211, 46215 | 28.97 / 28.99 / 28.97 | 36,479 / 36,449 / 36,472 | 2111.0 / 2109.3 / 2110.6 | 46.87-46.91% |
+| cs81 | 46208, 46212, 46216 | 28.98 / 29.00 / 29.01 | 36,470 / 36,442 / 36,423 | 2110.5 / 2108.8 / 2107.7 | 46.84-46.90% |
+
+cs80: mean +0.45% tokens/s over cs78 (36,606 vs 36,443); every cs80 run beats every run of the other arms. cs79 +0.07%
+(the pair-order RoPE backward costs +0.019 J per call, job 46021, and eats most of the table variant's saving). cs81
++0.01%: not adopted. The node was more shared than during cs78's own A/B (cs78 ~2109 here vs ~2118 there).
+
+Loss (job 46248, train_iters=200, cancelled at 100), 20-iteration mean lm loss:
+
+| iterations | cs73 (45923) | cs78 (46130) | cs80 | cs80 vs cs78 |
+|---|---|---|---|---|
+| 1-20 | 11.4806 | 11.4810 | 11.4821 | +0.01% |
+| 21-40 | 10.9465 | 10.9477 | 10.9463 | -0.01% |
+| 41-60 | 10.5375 | 10.5349 | 10.5351 | +0.00% |
+| 61-80 | 9.7802 | 9.7778 | 9.7813 | +0.04% |
+| 81-100 | 8.9736 | 8.9887 | 8.9961 | +0.08% |
+
 ## Training speed in tokens/s across the study (2026-12-16)
 Data tokens/s/GPU = GBS x 8192 / step time / 4 GPUs (every run's log also prints it in the dllm_flops.py summary).
 It is the wall-clock training speed: every preset runs the same LLaDA objective on the same data, so a step takes
@@ -1192,6 +1237,7 @@ precision the GEMMs run in. Both counts are matmul FLOPs only (norms, softmax, c
 | cs72 = cs71 + attention output O written as FP8 by cuDNN (no O-proj input cast) | 45709 | 516 | 29.19 | 36,208 | 2.52x | 2095.3 | 46.6% | 2013.0 (performed FLOPs) |
 | **cs73 = cs72 + rank load rebalance (noise levels dealt by measured finish time)** | 45909 | 516 | 28.98 | **36,464** | **2.54x** | **2110.1** | **46.9%** | 2027.1 (performed FLOPs) |
 | **cs78 = cs73 + attention dO cast without the amax scan (scale predicted from the layer above, x16 headroom)** | 46154 | 516 | 28.87 | **36,608** | **2.55x** | **2118.5** | **47.1%** | 2035.1 (performed FLOPs) |
+| **cs80 = cs78 + RoPE and FP8 cast in the QKV GEMM epilogue, sin/cos in the kernel (shared node; +0.45% over cs78 measured alongside)** | 46206 | 516 | 28.86 | **36,616** | **2.55x** | **2118.9** | **47.1%** | 2035.5 (performed FLOPs) |
 
 cs66 was measured on a day the node ran ~0.7% slower (cs60 35,081 in the same batch); scaled to cs60's 44507 run it would be ~35,395 tok/s/GPU, 2048 full-model TF/GPU.
 
